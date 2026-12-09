@@ -6,9 +6,95 @@ exports credentials nor implements or replaces its verification mechanisms.
 from __future__ import annotations
 
 import json
+import time
 from urllib.parse import urlsplit
 
 _PATHS = frozenset({"/wapi/zpgeek/search/joblist.json", "/wapi/zpgeek/job/detail.json"})
+_WORKBENCH_JOBS_URL = "https://www.zhipin.com/web/geek/jobs"
+_PAGE_WAIT_SECONDS = 12
+_VERIFICATION_PAGE = r"""() => {
+      const text=(document.body?.innerText || '').slice(0,8000);
+      const visibleVerificationFrame=[...document.querySelectorAll('iframe')].some(frame=>
+        /captcha|verify|geetest/i.test(frame.src) && frame.getClientRects().length>0);
+      return /\/safe-validate|\/captcha|\/verify/.test(location.pathname)
+        || /安全验证|请完成验证|拖动滑块/.test(text) || visibleVerificationFrame;
+    }"""
+_PAGE_CLIENT = r"""() => {
+      const chunks = window.webpackChunkgeek;
+      if (!Array.isArray(chunks)) return null;
+      let loader;
+      chunks.push([['jobagent_readonly_'+crypto.randomUUID()],{},r=>loader=r]);
+      chunks.pop();
+      if (!loader?.m) return null;
+      const matches = Object.entries(loader.m).filter(([,factory])=>{
+        const source=String(factory);
+        return source.includes('X-Requested-With') && source.includes('zp_token')
+          && source.includes('interceptors.request.use');
+      });
+      const clients=[...new Set(matches.flatMap(([id])=>Object.values(loader(id))).filter(value=>
+        typeof value?.get==='function' && value.interceptors?.request && value.interceptors?.response))];
+      return clients.length === 1 ? clients[0] : null;
+    }"""
+_PAGE_STATE = r"""(() => {
+      if (location.origin !== 'https://www.zhipin.com')
+        return location.origin === 'null' ? 'loading' : 'wrong_origin';
+      if (VERIFY_PAGE()) return 'verification';
+      if (!['interactive', 'complete'].includes(document.readyState)) return 'loading';
+      if (/^\/web\/user\/?$/.test(location.pathname)) {
+        const panels = document.querySelectorAll('.sign-content, .login-dialog, .passport-login-container, .dialog-wrap .sign-form');
+        if ([...panels].some(panel => panel.getClientRects().length && getComputedStyle(panel).visibility === 'visible'
+            && /扫码登录|密码登录|短信登录|验证码登录|请在App端确认登录/.test(panel.innerText))) return 'login';
+      }
+      if (location.pathname.replace(/\/$/, '') !== '/web/geek/jobs') return 'other_boss_page';
+      try { return PAGE_CLIENT() ? 'ready' : 'client_unavailable'; }
+      catch (_) { return 'client_unavailable'; }
+    })()""".replace("VERIFY_PAGE", f"({_VERIFICATION_PAGE})").replace("PAGE_CLIENT", f"({_PAGE_CLIENT})")
+
+
+def workbench_page_state(cdp, *, timeout=2):
+    result = cdp.evaluate(_PAGE_STATE, timeout=timeout, strict_deadline=True)
+    observation = result.get("result") if isinstance(result, dict) else None
+    return observation.get("value") if isinstance(observation, dict) else None
+
+
+def wait_for_workbench_page(cdp):
+    """Prepare the bound official jobs page before consuming a guarded request."""
+    from jobagent.platforms.discovery import CollectionError
+
+    deadline = time.monotonic() + _PAGE_WAIT_SECONDS
+    navigated = False
+    code = "boss_read_origin_mismatch"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            state = workbench_page_state(cdp, timeout=min(remaining, 2))
+        except RuntimeError:
+            # The page can replace its execution context during navigation.
+            state = None
+        if state == "ready":
+            return
+        if state == "login":
+            raise CollectionError("boss_login_required", "BOSS requires login",
+                user_prompt="请在 Workbench 打开的 BOSS 直聘页面登录，然后继续原搜索。")
+        if state == "verification":
+            raise CollectionError("boss_verification_required", "BOSS requires page verification",
+                details={"requires_user_action": True, "retryable": False,
+                         "request_preserved": True, "automatic_retry_allowed": False})
+        if state == "wrong_origin":
+            code = "boss_read_origin_mismatch"
+            break
+        if state in {"other_boss_page", "client_unavailable"}:
+            code = "boss_page_client_unavailable"
+        if state == "other_boss_page" and not navigated and (remaining := deadline - time.monotonic()) > 0:
+            navigated = True
+            try:
+                cdp.send("Page.navigate", {"url": _WORKBENCH_JOBS_URL},
+                         timeout=min(remaining, 2), strict_deadline=True)
+            except RuntimeError:
+                # A dispatched navigation can still finish after a lost acknowledgement.
+                pass
+        time.sleep(max(0, min(0.2, deadline - time.monotonic())))
+    raise CollectionError(code, "The selected BOSS jobs page is not ready",
+        details={"retryable": False, "request_preserved": True, "automatic_retry_allowed": False})
 
 
 def request_json(cdp, url):
@@ -19,37 +105,21 @@ def request_json(cdp, url):
     script = r"""(async () => {
       const target = new URL(READ_URL);
       if (location.origin !== target.origin) return {readerError:'boss_read_origin_mismatch'};
-      const text=(document.body?.innerText || '').slice(0,8000);
-      const visibleVerificationFrame=[...document.querySelectorAll('iframe')].some(frame=>
-        /captcha|verify|geetest/i.test(frame.src) && frame.getClientRects().length>0);
-      if (/\/safe-validate|\/captcha|\/verify/.test(location.pathname)
-          || /安全验证|请完成验证|拖动滑块/.test(text) || visibleVerificationFrame)
-        return {readerError:'boss_verification_required'};
+      if (VERIFY_PAGE()) return {readerError:'boss_verification_required'};
       // Resolve the already-loaded request client by its interface, not a
       // build-specific module number. Ambiguity stops collection.
-      const chunks = window.webpackChunkgeek;
-      if (!Array.isArray(chunks)) return {readerError:'boss_page_client_unavailable'};
-      let loader;
-      chunks.push([['jobagent_readonly_'+crypto.randomUUID()],{},r=>loader=r]);
-      chunks.pop();
-      if (!loader?.m) return {readerError:'boss_page_client_unavailable'};
-      const matches = Object.entries(loader.m).filter(([,factory])=>{
-        const source=String(factory);
-        return source.includes('X-Requested-With') && source.includes('zp_token')
-          && source.includes('interceptors.request.use');
-      });
-      const clients=[...new Set(matches.flatMap(([id])=>Object.values(loader(id))).filter(value=>
-        typeof value?.get==='function' && value.interceptors?.request && value.interceptors?.response))];
-      if (clients.length !== 1) return {readerError:'boss_page_client_unavailable'};
+      const client = PAGE_CLIENT();
+      if (!client) return {readerError:'boss_page_client_unavailable'};
       try {
-        const result=await clients[0].get(target.pathname, {
+        const result=await client.get(target.pathname, {
           // Do not let session recovery replay this read inside the site client.
           params:Object.fromEntries(target.searchParams), isLoading:false, timeout:8000, retryCount:1});
         if (!result || typeof result!=='object' || JSON.stringify(result).length>2097152)
           return {readerError:'boss_read_response_invalid'};
         return result;
       } catch (_) { return {readerError:'boss_read_transport_failed'}; }
-    })()""".replace("READ_URL", json.dumps(url))
+    })()""".replace("READ_URL", json.dumps(url)).replace("VERIFY_PAGE", f"({_VERIFICATION_PAGE})").replace(
+        "PAGE_CLIENT", f"({_PAGE_CLIENT})")
     try:
         result = cdp.evaluate(script, await_promise=True, timeout=12)
     except Exception as exc:

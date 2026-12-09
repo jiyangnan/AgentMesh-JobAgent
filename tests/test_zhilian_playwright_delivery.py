@@ -127,6 +127,40 @@ def test_existing_online_resume_is_observed_without_using_attachment_default(chr
             inventory(runtime,{},account_label='另一账号')
 
 
+@pytest.mark.parametrize('default_kind', ['online', 'attachment'])
+def test_managed_preview_reads_but_never_changes_the_online_resume(monkeypatch, default_kind):
+    from jobagent.platforms.zhilian import playwright_delivery as delivery
+
+    rows = {'online': '我的在线简历', 'attachment': '项目经理.pdf'}
+    account = '测试账号'
+    selected = {'selected': rows[default_kind], 'options': [
+        {'reference': name, 'kind': kind} for kind, name in rows.items()]}
+    observed = []
+
+    def read_resume(runtime, work, *, account_label, refresh):
+        assert account_label == account and refresh is True
+        observed.append(account_label)
+        return None, selected
+
+    def no_cli_preference(*_):
+        pytest.fail('Workbench must not use or write the CLI round preference')
+
+    monkeypatch.setattr(delivery, 'inventory', read_resume)
+    monkeypatch.setattr(delivery, 'read_history', lambda *args, **kwargs: {'entries': {}})
+    monkeypatch.setattr(delivery, 'preference', no_cli_preference)
+    adapter = ZhilianDelivery(SimpleNamespace(), managed=True)
+    adapter.identity = {'account_label': account}
+    adapter.page = SimpleNamespace(bring_to_front=lambda: None)
+    work = {'binding': {'job_id': 'CC1'}}
+    if default_kind == 'online':
+        result = adapter._inspect(work)
+        assert result['resume_reference'] == rows['online'] and result['submission_attempted'] is False
+    else:
+        with pytest.raises(BrowserWorkError, match='Select the existing online resume'):
+            adapter._inspect(work)
+    assert observed == [account]
+
+
 def test_submission_uses_checkpoint_and_reconciliation_never_clicks_again(chrome,monkeypatch,tmp_path):
     monkeypatch.setattr(state,'STATE_DIR',tmp_path)
     with PlaywrightRuntime(chrome) as runtime:
@@ -150,6 +184,29 @@ def test_submission_uses_checkpoint_and_reconciliation_never_clicks_again(chrome
         with pytest.raises(BrowserWorkError,match='no second click'):
             adapter._submit(work,may_act=False)
         assert page.evaluate('window.submits')==1
+
+
+def test_submission_rechecks_delayed_official_history_once_without_second_click(chrome,monkeypatch,tmp_path):
+    monkeypatch.setattr(state,'STATE_DIR',tmp_path)
+    with PlaywrightRuntime(chrome) as runtime:
+        page=runtime.context.pages[0];runtime.page=page
+        page.set_content('''<div class="summary-planes__action"><button>立即投递</button></div>''')
+        page.locator('button').evaluate('e=>e.onclick=()=>{window.submits=(window.submits||0)+1}')
+        adapter=ZhilianDelivery(runtime);adapter.page=page
+        adapter.identity={'account_label':'测试账号','title':'数据产品经理','company':'测试公司'}
+        adapter.preflight={'resume_state':'not_sent','resume_reference':'我的在线简历'}
+        work={'work_id':'fixture-delayed-send','nonce':'once','binding':{'job_id':'CC1'},'task':{'resume_reference':'我的在线简历'}}
+        row={'title':'数据产品经理','company':'测试公司','id':'CC1',
+             'recorded_at':datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')}
+        calls={'n':0}
+        def delayed_history(*args,**kwargs):
+            calls['n']+=1
+            return {'entries':{'CC1':row} if calls['n']>=2 else {}}
+        monkeypatch.setattr('jobagent.platforms.zhilian.playwright_delivery.read_history',delayed_history)
+        monkeypatch.setattr(page,'wait_for_timeout',lambda ms:None)
+        result=adapter._submit(work,may_act=True)
+        assert result['outcome']=='success' and result['evidence']['resume_reference']=='我的在线简历'
+        assert calls['n']==2 and page.evaluate('window.submits')==1
 
 
 def test_missing_submission_checkpoint_cannot_claim_success(chrome,monkeypatch,tmp_path):

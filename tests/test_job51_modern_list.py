@@ -67,6 +67,36 @@ def test_wrong_bound_identity_stops_collection(page,fault):
     assert _snapshot_failure(data)=='job51_card_coverage_incomplete'
 
 
+@pytest.mark.parametrize(('url', 'company_link', 'matching_title', 'excluded'), [
+    ('https://tuvsud.51job.com/#/joinus/list?ctmid=123', 'https://tuvsud.51job.com/#/home', True, True),
+    ('https://tuvsud.51job.com/#/joinus/list?ctmid=123', 'https://tuvsud.51job.com/#/home', False, False),
+    ('https://tuvsud.51job.com/#/joinus/list?ctmid=123', 'https://other.51job.com/#/home', True, False),
+    ('https://other.51job.com/#/joinus/list?ctmid=123', 'https://other.51job.com/#/home', True, False),
+    ('https://tuvsud.51job.com/#/joinus/list?ctmid=123&other=1', 'https://tuvsud.51job.com/#/home', True, False),
+])
+def test_known_employer_career_list_does_not_block_bound_jobs(page, url, company_link, matching_title, excluded):  # noqa: F811
+    install(page)
+    evaluate(page, f"""(() => {{
+        const row = document.querySelector('#bound').__vue__.$props.joblist[10];
+        row.jobHref = {json.dumps(url)};
+        if (!{json.dumps(matching_title)}) row.jobName = '不同的岗位';
+        const company = document.querySelectorAll('.joblist-item')[10].querySelector('.cname');
+        company.href = {json.dumps(company_link)};
+        company.classList.add('comp');
+        return true;
+    }})()""")
+    snapshot = evaluate(page, build_job51_snapshot_script(40))
+    assert snapshot['candidateCount'] == 20
+    if excluded:
+        assert snapshot['invalidCardCount'] == 0
+        assert len(snapshot['cards']) == 19
+        assert all(card['jobId'] != '1010' and card['jobDesc'] for card in snapshot['cards'])
+        assert _snapshot_failure(snapshot) == ''
+    else:
+        assert snapshot['invalidCardCount'] == 1
+        assert _snapshot_failure(snapshot) == 'job51_card_coverage_incomplete'
+
+
 def test_second_page_requires_pager_not_url_and_old_rows_are_not_returned(page):
     install(page)
     class Driver:

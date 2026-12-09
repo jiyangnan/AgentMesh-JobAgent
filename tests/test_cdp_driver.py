@@ -533,6 +533,32 @@ def test_search_url_reuse_distinguishes_liepin_pages():
     assert CDPBossDriver._same_search_url(current, first) is False
 
 
+@pytest.mark.parametrize(
+    "requested_page, canonical_query, ready",
+    [
+        (0, "key=AI&city=050090&dq=050090&salaryCode=100", True),
+        (0, "key=AI&dq=050090&salaryCode=100", True),
+        (0, "key=BI&dq=050090&salaryCode=100", False),
+        (0, "key=AI&dq=020&salaryCode=100", False),
+        (0, "key=AI&city=020&dq=050090&salaryCode=100", False),
+        (0, "key=AI&dq=050090", False),
+        (0, "key=AI&dq=050090&salaryCode=100&pageSize=20", False),
+        (1, "key=AI&dq=050090&salaryCode=100", False),
+    ],
+)
+def test_liepin_search_ready_for_canonical_defaults_only(monkeypatch, requested_page, canonical_query, ready):
+    path = "https://www.liepin.com/zhaopin/"
+    wanted = (f"{path}?key=AI&city=050090&dq=050090&salaryCode=100"
+              f"&currentPage={requested_page}&pageSize=40&scene=input&sfrom=search_job_pc")
+    driver = make_driver(json.dumps({
+        "url": f"{path}?{canonical_query}", "title": "深圳招聘",
+        "readyState": "complete", "jobLinkCount": 3,
+    }))
+    monkeypatch.setattr(driver, "_ensure_connected_for_url", lambda _url: "about:blank")
+    monkeypatch.setattr(cdp_driver.time, "sleep", lambda _seconds: None)
+    assert driver.open_url_in_new_tab(wanted)["ok"] is ready
+
+
 def test_open_url_waits_for_liepin_job_auth_hydration(monkeypatch):
     url = "https://www.liepin.com/job/1983061929.shtml"
     driver = make_driver([

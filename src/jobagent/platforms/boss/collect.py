@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 from jobagent.domain.models import Job
@@ -95,7 +95,9 @@ class BossDataDriver:
             if getattr(self.driver, "bulk_readonly", False):
                 raise PlatformEnvironmentRejectedError("boss",
                     "Boss rejected the read-only request; preserve the session and task", upstream_code=code)
-            return self._fetch_visible_page(query, city_code, page, page_size)
+            return self._fetch_visible_page(
+                query, city_code, page, page_size, rejection_observed=True,
+            )
         if code != 0:
             raise RuntimeError(
                 f"Boss job search API failed with code {code}: "
@@ -109,16 +111,16 @@ class BossDataDriver:
         city_code: str,
         page: int,
         page_size: int,
+        *,
+        rejection_observed: bool = False,
     ) -> dict[str, Any]:
-        """Read one rendered page after the standalone API request is rejected."""
+        """Read a rendered page, retaining any actual upstream rejection evidence."""
         snapshot_page = getattr(self.driver, "snapshot_search_page", None)
         open_page = getattr(self.driver, "open_url_in_new_tab", None)
         execute = getattr(self.driver, "_exec_js", None)
         if not callable(snapshot_page) and (not callable(open_page) or not callable(execute)):
-            raise PlatformEnvironmentRejectedError(
-                "boss",
-                "Boss rejected the current browser environment and visible-page recovery is unavailable",
-                upstream_code=37,
+            self._visible_read_failed(
+                "visible-page recovery is unavailable", rejection_observed,
             )
         url = (
             f"{self.SEARCH_URL}?query={quote(query)}"
@@ -141,10 +143,12 @@ class BossDataDriver:
                         "Boss requires a visible security verification before Discover can continue",
                         "请在已经打开的 Boss 直聘页面完成安全验证，完成后回复我“已完成验证”。",
                     )
-                raise PlatformEnvironmentRejectedError(
-                    "boss",
-                    "Boss rejected the current browser environment and the search page could not be opened",
-                    upstream_code=37,
+                self._visible_read_failed(
+                    str(opened.get("error") or "search page could not be opened")
+                    if isinstance(opened, dict) else "unexpected page-open result",
+                    rejection_observed or bool(
+                        isinstance(opened, dict) and opened.get("environmentRejected")
+                    ),
                 )
             result = execute(script, timeout=8)
         snapshot: dict[str, Any]
@@ -192,10 +196,28 @@ class BossDataDriver:
                 "Boss 搜索页仍在加载。请保持 Job Agent 专用 Chrome 打开，等待页面出现职位列表；"
                 "如果页面要求登录或安全验证，请完成后回复我“页面已就绪”。",
             )
-        raise PlatformEnvironmentRejectedError(
-            "boss",
-            "Boss rejected the current browser environment and the visible search page returned no readable jobs",
-            upstream_code=37,
+        self._visible_read_failed(
+            str(snapshot.get("lastError") or snapshot.get("error")
+                or "visible search page returned no readable outcome"),
+            rejection_observed,
+        )
+
+    @staticmethod
+    def _visible_read_failed(last_error: str, rejection_observed: bool) -> NoReturn:
+        # A missing/failed observation cannot establish a platform rejection.
+        # Preserve a real API rejection, however; transport errors must not
+        # erase it or authorize another automatic collection attempt.
+        if rejection_observed:
+            raise PlatformEnvironmentRejectedError(
+                "boss",
+                "Boss rejected the API request and visible-page recovery did not succeed",
+                upstream_code=37,
+            )
+        raise UserActionRequiredError(
+            "boss_search_page_unavailable",
+            f"Boss search page could not be read: {last_error[:500]}",
+            "无法读取 Boss 搜索页，尚不能判断平台是否拒绝。请保持 Job Agent 专用 Chrome 打开，"
+            "检查页面和网络；页面可见后回复我“页面已就绪”，继续原任务。",
         )
 
     def _parse_job(self, raw: dict[str, Any], city_name: str = "") -> Job:

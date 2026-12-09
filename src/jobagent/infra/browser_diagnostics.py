@@ -53,7 +53,8 @@ def _inspection_script(platform: str) -> str:
     """
 
 
-def diagnose_browser(platform: str, *, port: int = ChromeInstanceManager.DEFAULT_PORT) -> dict[str, Any]:
+def diagnose_browser(platform: str, *, port: int = ChromeInstanceManager.DEFAULT_PORT,
+                     check_workbench_reader: bool = False) -> dict[str, Any]:
     """Inspect an existing platform tab without launching Chrome or navigating."""
     started = time.monotonic()
     manager = ChromeInstanceManager(port=port)
@@ -109,12 +110,17 @@ def diagnose_browser(platform: str, *, port: int = ChromeInstanceManager.DEFAULT
             "next_suggested": f"jobagent {platform} login --check",
         }
     client = CDPClient()
+    reader_ready = False
     try:
         client.connect(websocket_url, timeout=5)
         result = client.evaluate(_inspection_script(platform), timeout=5)
         raw = result.get("result", {}).get("value", "{}")
         page = json.loads(raw) if isinstance(raw, str) else raw
         page = page if isinstance(page, dict) else {}
+        if check_workbench_reader and platform == "boss" and len(pages) == 1:
+            from jobagent.drivers.boss.page_reader import workbench_page_state
+
+            reader_ready = workbench_page_state(client) == "ready"
     except Exception as exc:
         return {
             "ok": False,
@@ -172,6 +178,7 @@ def diagnose_browser(platform: str, *, port: int = ChromeInstanceManager.DEFAULT
         },
         "ready_for_platform_work": ready_for_platform_work,
         "verification_required": verification_required,
+        **({"workbench_reader_ready": reader_ready} if check_workbench_reader else {}),
         "probe_elapsed_ms": round((time.monotonic() - started) * 1000),
         "next_suggested": None if ready_for_platform_work else f"jobagent {platform} login --check",
     }

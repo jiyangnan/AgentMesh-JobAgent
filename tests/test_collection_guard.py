@@ -1,4 +1,5 @@
 """Offline regression coverage for rejected-read bursts and preserved recovery."""
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -128,6 +129,168 @@ def test_first_rejection_stops_all_later_reads_and_new_reader_construction(tmp_p
     with pytest.raises(CollectionError):
         CollectionReader()
     assert len(attempts) == 1
+
+
+def test_workbench_boss_login_pause_leaves_the_read_permit_available(tmp_path, monkeypatch, clock):
+    from jobagent.drivers.boss import page_reader
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    monkeypatch.setattr(page_reader, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=guards.time.sleep))
+    values = iter(("loading", "login", "ready", {"code": 0, "zpData": {"jobList": []}}))
+
+    def evaluate(*args, **kwargs):
+        return {"result": {"value": next(values)}}
+
+    manager = SimpleNamespace(user_data_dir=tmp_path / "chrome")
+    driver = SimpleNamespace(manager=manager, track_round=False, cdp=SimpleNamespace(evaluate=evaluate))
+    reader = CollectionReader(driver=driver)
+    url = "https://www.zhipin.com/wapi/zpgeek/search/joblist.json"
+    with pytest.raises(CollectionError) as paused:
+        reader.api_fetch(url)
+    assert paused.value.code == "boss_login_required"
+    assert reader._boss_guard._load()["total_requests"] == 0
+    assert reader.api_fetch(url)["code"] == 0
+    assert reader._boss_guard._load()["total_requests"] == 1
+
+
+def test_workbench_navigates_from_city_home_before_the_guarded_read(tmp_path, monkeypatch, clock):
+    from jobagent.drivers.boss import page_reader
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    monkeypatch.setattr(page_reader, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=guards.time.sleep))
+    calls = []
+    values = iter(("other_boss_page", "loading", "ready", {"code": 0, "zpData": {"jobList": []}}))
+
+    def evaluate(_expression, **kwargs):
+        calls.append("request" if kwargs.get("await_promise") else "preflight")
+        return {"result": {"value": next(values)}}
+
+    def send(method, params, **_kwargs):
+        calls.append((method, params))
+        return {"frameId": "bound-frame"}
+
+    driver = SimpleNamespace(manager=SimpleNamespace(user_data_dir=tmp_path / "chrome"),
+                             track_round=False, cdp=SimpleNamespace(evaluate=evaluate, send=send))
+    reader = CollectionReader(driver=driver)
+    assert reader.api_fetch("https://www.zhipin.com/wapi/zpgeek/search/joblist.json")["code"] == 0
+    assert calls == ["preflight", ("Page.navigate", {"url": "https://www.zhipin.com/web/geek/jobs"}),
+                     "preflight", "preflight", "request"]
+    assert reader._boss_guard._load()["total_requests"] == 1
+    reader._boss_guard.assert_available()
+
+
+def test_workbench_missing_page_client_does_not_consume_a_read(tmp_path, monkeypatch, clock):
+    from jobagent.drivers.boss import page_reader
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    monkeypatch.setattr(page_reader, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=guards.time.sleep))
+
+    def evaluate(_expression, **kwargs):
+        assert not kwargs.get("await_promise")
+        return {"result": {"value": "client_unavailable"}}
+
+    driver = SimpleNamespace(manager=SimpleNamespace(user_data_dir=tmp_path / "chrome"),
+                             track_round=False, cdp=SimpleNamespace(evaluate=evaluate))
+    reader = CollectionReader(driver=driver)
+    with pytest.raises(CollectionError) as error:
+        reader.api_fetch("https://www.zhipin.com/wapi/zpgeek/search/joblist.json")
+    assert error.value.code == "boss_page_client_unavailable"
+    assert reader._boss_guard._load()["total_requests"] == 0
+    assert not reader._boss_guard.path.exists()
+
+
+def test_workbench_verification_preflight_blocks_before_any_navigation(tmp_path, clock):
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    def evaluate(_expression, **kwargs):
+        assert not kwargs.get("await_promise")
+        return {"result": {"value": "verification"}}
+
+    driver = SimpleNamespace(manager=SimpleNamespace(user_data_dir=tmp_path / "chrome"),
+                             track_round=False, cdp=SimpleNamespace(evaluate=evaluate))
+    reader = CollectionReader(driver=driver)
+    with pytest.raises(CollectionError) as error:
+        reader.api_fetch("https://www.zhipin.com/wapi/zpgeek/search/joblist.json")
+    assert error.value.code == "boss_verification_required"
+    assert reader._boss_guard._load()["blocked"]["code"] == "boss_verification_required"
+    assert reader._boss_guard._load()["total_requests"] == 0
+
+
+def test_technical_recovery_audits_the_local_block_without_resetting_budget(tmp_path, clock):
+    guard = guards.CollectionGuard(tmp_path / "chrome")
+
+    def read():
+        raise CollectionError("boss_page_client_unavailable", "fixture")
+
+    with pytest.raises(CollectionError):
+        guard.call('list', read)
+    original = guard._load()
+    block = original.pop("blocked")
+    clock.now += guards.RECOVERY_DELAY_SECONDS
+    result = guard.recover_local_preflight(confirmed=True, operator='fixture operator',
+        check_page=lambda: {'ready_for_platform_work': True, 'verification_required': False,
+                            'workbench_reader_ready': True})
+    saved = guard._load()
+    event, = saved['technical_recoveries']
+    assert event == result['technical_recovery']
+    assert event['reason'] == 'boss_page_client_unavailable' and event['operator'] == 'fixture operator'
+    assert event["blocked_at"] == block["at"] and event["at"] == clock.now
+    assert event["previous_block_sha256"] == hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()
+    assert {key: value for key, value in saved.items() if key != "technical_recoveries"} == original
+    guard.assert_available()
+
+
+@pytest.mark.parametrize('code, upstream', [
+    ('boss_page_client_unavailable', 36),
+    ('boss_verification_required', None),
+    ('boss_read_transport_failed', None),
+])
+def test_technical_recovery_refuses_platform_and_unapproved_reasons(tmp_path, clock, code, upstream):
+    guard = guards.CollectionGuard(tmp_path / "chrome")
+    guard.block(code, upstream_code=upstream)
+    started = guard.path.read_bytes()
+    clock.now += guards.RECOVERY_DELAY_SECONDS
+    with pytest.raises(CollectionError, match='stopped'):
+        guard.recover_local_preflight(confirmed=True, operator='fixture operator',
+            check_page=lambda: pytest.fail('ineligible guard reached the browser'))
+    assert guard.path.read_bytes() == started
+
+
+def test_technical_recovery_requires_confirmation_cooldown_and_the_ready_reader(tmp_path, clock):
+    guard = guards.CollectionGuard(tmp_path / "chrome")
+    guard.block("boss_page_client_unavailable")
+    started = guard.path.read_bytes()
+
+    def no_probe():
+        pytest.fail("recovery probed before eligibility was established")
+
+    for confirmed, operator in ((False, "fixture operator"), (True, ""), (True, "fixture operator")):
+        with pytest.raises(CollectionError):
+            guard.recover_local_preflight(confirmed=confirmed, operator=operator, check_page=no_probe)
+    clock.now += guards.RECOVERY_DELAY_SECONDS
+    with pytest.raises(CollectionError):
+        guard.resume(confirmed=True, check_page=no_probe)
+    for observation in (
+            {"ready_for_platform_work": True, "verification_required": False, "workbench_reader_ready": False},
+            {"ready_for_platform_work": True, "verification_required": True, "workbench_reader_ready": True},
+            {"ready_for_platform_work": False, "verification_required": False, "workbench_reader_ready": True}):
+        with pytest.raises(CollectionError):
+            guard.recover_local_preflight(confirmed=True, operator="fixture operator",
+                                          check_page=lambda: observation)
+    assert guard.path.read_bytes() == started
+
+
+def test_preflight_verification_does_not_overwrite_a_concurrent_upstream_stop(tmp_path, clock):
+    guard = guards.CollectionGuard(tmp_path / "chrome")
+    guard.block("boss_list_request_rejected", upstream_code=36)
+    started = guard.path.read_bytes()
+    with pytest.raises(CollectionError) as stopped:
+        guard.block("boss_verification_required")
+    assert stopped.value.details["upstream_code"] == 36
+    assert guard.path.read_bytes() == started
 
 
 def test_same_profile_cannot_issue_concurrent_requests(tmp_path, clock):

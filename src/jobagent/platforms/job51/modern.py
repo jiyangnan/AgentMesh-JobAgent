@@ -39,8 +39,16 @@ function job51BoundRows(nodes) {
         || title!==clean(row.jobName) || title!==clean(visible.jobTitle)
         || company!==clean(row.fullCompanyName)
         || clean(node.querySelector('.sal')?.textContent)!==clean(row.provideSalaryString)
-        || (areaText!==rowArea && !(areaText==='远程办公' && !rowArea))
-        || !url || url.protocol!=='https:' || url.hostname!=='jobs.51job.com'
+        || (areaText!==rowArea && !(areaText==='远程办公' && !rowArea))) {
+      invalid++; continue;
+    }
+    // This verified employer link opens its careers list. It carries no
+    // individual opening and is corroborated by the card's company link.
+    if (url && /^https:\/\/tuvsud\.51job\.com\/#\/joinus\/list\?ctmid=\d+$/.test(url.href)
+        && node.querySelector('a.comp[href]')?.href==='https://tuvsud.51job.com/#/home') {
+      excluded.add(id); continue;
+    }
+    if (!url || url.protocol!=='https:' || url.hostname!=='jobs.51job.com'
         || url.port || url.username || url.password
         || !new RegExp('^/(?:[^/]+/)?'+id+'\\.html$').test(url.pathname)) {
       invalid++; continue;

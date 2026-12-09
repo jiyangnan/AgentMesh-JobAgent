@@ -21,6 +21,57 @@ from jobagent.platforms.liepin.selectors import build_liepin_snapshot_script
 QUERY = "AI 产品经理"
 
 
+@pytest.mark.parametrize(
+    "link, expected_id",
+    [
+        ("https://www.liepin.com/job/1986289295.shtml", "1986289295"),
+        ("https://www.liepin.com/a/82886481.shtml", "82886481"),
+        ("", ""),
+        ("https://www.liepin.com.example.test/job/1986289295.shtml", ""),
+    ],
+)
+def test_split_view_card_needs_an_exact_official_link(link, expected_id):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to execute the offline DOM extractor")
+    harness = r'''
+      const text = "AI产品经理\n20-40k·16薪\n3-5年\n本科\n示例公司\n深圳";
+      const labels = {
+        '.search-job-card-name-text': 'AI产品经理',
+        '.search-job-card-salary': '20-40k·16薪',
+        '.search-job-card-comp-name': '示例公司',
+        '.search-job-card-location': '深圳'
+      };
+      const card = {
+        innerText: text, tagName: 'DIV', getAttribute: () => null,
+        classList: {contains: name => ['job-card-pc-container', 'search-job-card'].includes(name)},
+        getClientRects: () => [1], getBoundingClientRect: () => ({width: 100,height:40}),
+        querySelector: selector => labels[selector] ? {innerText: labels[selector]} : null,
+        __reactInternalInstance$fixture: {
+          return: {memoizedProps: {item: {card: {job: {jobId: '86289295', link: FIXTURE_LINK}}}}}
+        }
+      };
+      global.location = {href:'https://www.liepin.com/zhaopin/?key=AI',origin:'https://www.liepin.com'};
+      global.document = {title:'深圳招聘',body:{innerText:text},querySelector:()=>null,
+        querySelectorAll: selector =>
+          selector.includes('.job-card-pc-container') ? [card] : []};
+      global.window = {getComputedStyle:()=>({display:'block',visibility:'visible',opacity:1})};
+    '''.replace("FIXTURE_LINK", json.dumps(link))
+    result = subprocess.run([node, "-e", harness + "console.log(" + build_liepin_snapshot_script() + ");"],
+                            check=True, capture_output=True, text=True)
+    snapshot = json.loads(result.stdout)
+    if expected_id:
+        item, = snapshot["cards"]
+        assert (item["jobId"], item["jobUrl"], item["jobTitle"], item["companyName"], item["cityName"]) == (
+            expected_id, link, "AI产品经理", "示例公司", "深圳")
+        assert snapshot["cityEvidence"]["jobCardCount"] == 1
+        assert snapshot["cityEvidence"]["resultSurface"] is True
+    else:
+        assert snapshot["cards"] == []
+        assert snapshot["cityEvidence"]["jobCardCount"] == 0
+        assert snapshot["cityEvidence"]["resultSurface"] is False
+
+
 def result_url(page: int = 1, query: str = QUERY) -> str:
     return "https://www.liepin.com/zhaopin/?" + urlencode(
         {"key": query, "city": "050090", "dq": "050090", "currentPage": page - 1}

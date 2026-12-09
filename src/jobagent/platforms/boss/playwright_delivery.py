@@ -10,6 +10,9 @@ from jobagent.infra.browser_work import BrowserWorkError
 CHAT_URL = "https://www.zhipin.com/web/geek/chat"
 ACCOUNT = ".nav-figure .label-text"
 ROOT = ".chat-conversation"
+START_CHAT = ".job-banner .btn-startchat"
+OPEN_CONFIRM_WAIT_SECONDS = 10
+IDENTITY_WAIT_SECONDS = 8
 RECEIPT_WAIT_SECONDS = 12
 SEND_ENABLE_WAIT_SECONDS = 3
 
@@ -88,7 +91,7 @@ class BossDelivery:
             return
         if status not in {"招聘中", "最新"}:
             raise BrowserWorkError("boss_availability_unknown", "An unknown job status cannot authorize communication.")
-        control = self.page.locator(".job-banner .btn-startchat:visible")
+        control = self.page.locator(f"{START_CHAT}:visible")
         if control.count() != 1:
             raise BrowserWorkError("boss_communication_control_unknown", "A unique job-bound communication control is required.")
         target = urlsplit(urljoin(self.page.url, control.get_attribute("redirect-url") or ""))
@@ -168,6 +171,74 @@ class BossDelivery:
         items.nth(indices[0]).click()
         self.page.locator(ROOT + " #chat-input").wait_for(state="visible")
 
+    def _wait_for_conversation_identity(self, root, work):
+        from jobagent.application.playwright_work import receipt_path
+        from jobagent.infra import state
+
+        job = work["task"]["job"]
+        anchor = work["task"].get("boss_recruiter_identity") or self.identity
+        approved_company = str(job["company"])
+        approved_title = str(job["title"])
+        anonymized = self._anonymized(approved_company)
+        started = time.monotonic()
+        reads = 0
+        while True:
+            self.runtime.guard.check()
+            if not self.runtime.same_route(self.page.url, CHAT_URL):
+                raise BrowserWorkError("boss_message_center_required", "Read and send only in the official Boss message center.")
+            # Read the labels and the displayed card together while the selected
+            # conversation loads. The snapshot does not select or change anything.
+            snapshot = root.evaluate_all("""roots => {
+                const labels = (selector, visible = false) => {
+                    const nodes = document.querySelectorAll('.chat-conversation ' + selector);
+                    if(nodes.length !== 1) return '';
+                    const node = nodes[0], bounds = node.getBoundingClientRect();
+                    if(visible && (!bounds.width || !bounds.height || getComputedStyle(node).visibility !== 'visible'))
+                        return '';
+                    return node.innerText.trim();
+                };
+                const cards = roots.length === 1 ? roots[0].querySelectorAll('.chat-position-content') : [];
+                const c = cards.length === 1 ? cards[0].__vue__?.conversation$ : null;
+                return {card: c ? {id:c.encryptJobId, title:c.jobName, company:c.brandName,
+                                   recruiter_name:c.name, recruiter_id:c.encryptBossId} : {},
+                        name:labels('.base-info .name-text', true),
+                        title:labels('.position-name', true),
+                        company:labels('.base-info > span:not(.base-title)')};
+            }""", isolated_context=False)
+            reads += 1
+            observed, name, title, company = (snapshot[k] for k in ("card", "name", "title", "company"))
+            checks = {
+                "job_id": (observed.get("id"), str(job["id"])),
+                "card_job_title": (observed.get("title"), title),
+                "card_recruiter_name": (observed.get("recruiter_name"), name),
+            }
+            # An anonymized listing can display the employer's actual brand in
+            # chat. A headhunter can omit the visible company and suffix the title.
+            if title not in {approved_title, approved_title + "（猎头职位）"}:
+                checks["visible_job_title"] = (title, approved_title)
+            if not name:
+                checks["visible_recruiter_name"] = (name, anchor.get("recruiter_name") or "non-empty")
+            if company:
+                checks["visible_company"] = (company, observed.get("company"))
+            if not anonymized:
+                checks["company"] = (observed.get("company"), approved_company)
+            if anchor.get("recruiter_name"):
+                checks["recruiter_name"] = (observed.get("recruiter_name"), anchor["recruiter_name"])
+            if anchor.get("recruiter_id") or not observed.get("recruiter_id"):
+                checks["recruiter_id"] = (observed.get("recruiter_id"), anchor.get("recruiter_id") or "non-empty")
+            mismatches = {field: {"observed": actual, "expected": expected}
+                          for field, (actual, expected) in checks.items() if actual != expected}
+            if not mismatches:
+                return observed, name, title, company or str(observed.get("company") or "")
+            elapsed = time.monotonic() - started
+            if elapsed >= IDENTITY_WAIT_SECONDS:
+                state.save_json(receipt_path(work["work_id"]).with_suffix(".identity-mismatch.json"), {
+                    "mismatches": mismatches, "reads": reads, "elapsed_ms": round(elapsed * 1000),
+                })
+                raise BrowserWorkError("boss_conversation_identity_unknown",
+                    "The displayed job, company and recruiter must agree with the exact bound conversation.")
+            self.page.wait_for_timeout(min(200, (IDENTITY_WAIT_SECONDS - elapsed) * 1000))
+
     def _conversation(self, work):
         self._account()
         if not self.runtime.same_route(self.page.url, CHAT_URL):
@@ -176,38 +247,10 @@ class BossDelivery:
         root = self.page.locator(ROOT + ":visible")
         if root.count() != 1:
             raise BrowserWorkError("boss_conversation_ambiguous", "Exactly one active conversation is required.")
-        # Read only the data bound to the displayed job card, never a store,
-        # API, component method, credential or unrelated conversation.
-        observed = root.locator(".chat-position-content").evaluate("""el => {
-            const c=el.__vue__?.conversation$;
-            if(!c)return null;
-            return {id:c.encryptJobId, title:c.jobName, company:c.brandName,
-                    recruiter_name:c.name, recruiter_id:c.encryptBossId};
-        }""", isolated_context=False)
         job = work["task"]["job"]
-        name = self._text(ROOT + " .base-info .name-text")
-        company_node = self.page.locator(ROOT + " .base-info > span:not(.base-title)")
-        company = company_node.first.inner_text().strip() if company_node.count() == 1 else ""
-        title = self._text(ROOT + " .position-name")
-        anchor = work["task"].get("boss_recruiter_identity") or self.identity
-        # Boss replaces the employer name with a "某…公司" label on anonymized
-        # postings; the conversation then shows the actual brand. The exact job
-        # ID, title and recruiter still bind the conversation. Headhunter
-        # conversations omit the company line and suffix the job title.
-        approved_company = str(job["company"])
-        approved_title = str(job["title"])
-        anonymized = self._anonymized(approved_company)
-        titles_ok = title in {approved_title, approved_title + "（猎头职位）"}
-        company_matches = company or str((observed or {}).get("company") or "")
-        if (not observed or observed.get("id") != str(job["id"]) or observed.get("title") != title
-                or not titles_ok
-                or (company and observed.get("company") != company)
-                or (not anonymized and str(observed.get("company") or "") != approved_company)
-                or observed.get("recruiter_name") != name or not observed.get("recruiter_id")
-                or any(anchor.get(k) and anchor[k] != observed.get(k) for k in ("recruiter_name", "recruiter_id"))):
-            raise BrowserWorkError("boss_conversation_identity_unknown", "The displayed job, company and recruiter must agree with the exact bound conversation.")
+        observed, name, title, company = self._wait_for_conversation_identity(root, work)
         self.identity.update(self.runtime.evidence(work), job_id=str(observed["id"]), job_url=job["url"],
-                             title=title, company=company_matches, recruiter_name=name, recruiter_id=observed["recruiter_id"])
+                             title=title, company=company, recruiter_name=name, recruiter_id=observed["recruiter_id"])
         messages = root.locator(".im-list .message-item.item-myself").evaluate_all("""nodes => nodes.map(n => ({
             id:n.getAttribute('data-mid') || '',
             text:(n.querySelector('.text-content')?.innerText || '').trim(),
@@ -290,6 +333,65 @@ class BossDelivery:
                 raise BrowserWorkError("boss_greeting_receipt_pending", "No new exact acknowledged message is visible; never resend.")
             self.page.wait_for_timeout(250)
 
+    def _open_communication(self, work):
+        from jobagent.application.playwright_work import receipt_path
+        from jobagent.infra import rounds, state
+
+        self._account()
+        receipt = receipt_path(work["work_id"])
+        state.save_json(receipt.with_suffix(".preflight.json"),
+            {"binding": work["binding"], "nonce": work["nonce"], "recruiter_id": self.identity["recruiter_id"],
+             "observed_at": rounds.utc_now()})
+        page = self.page
+        control = page.locator(f"{START_CHAT}:visible")
+        continued = page.locator(f"{START_CHAT}[data-isfriend='true']:visible").filter(
+            has_text=re.compile(r"^\s*继续沟通\s*$"))
+        default_notice = page.locator(".startchat-dialog:visible, .greet-pop:visible").filter(
+            has_text=re.compile(r"已向\s*BOSS\s*发送消息"))
+        detail_url = work["task"]["job"]["url"]
+        responses = []
+
+        def observe(response):
+            url = urlsplit(response.url)
+            if (len(responses) < 12 and url.scheme == "https" and url.hostname == "www.zhipin.com"
+                    and response.request.resource_type in {"xhr", "fetch"}):
+                responses.append({"path": url.path[:160], "status": response.status})
+
+        page.on("response", observe)
+        try:
+            control.click()
+            deadline = time.monotonic() + OPEN_CONFIRM_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                self.runtime.guard.check()
+                if self.runtime.same_route(page.url, CHAT_URL):
+                    return
+                if not self.runtime.same_route(page.url, detail_url):
+                    break
+                # Keep the detail document alive while BOSS establishes the conversation.
+                if continued.count() == 1 or default_notice.count() == 1:
+                    return
+                page.wait_for_timeout(100)
+        finally:
+            page.remove_listener("response", observe)
+
+        url = urlsplit(page.url)
+        official = url.scheme == "https" and url.hostname == "www.zhipin.com"
+        on_detail = self.runtime.same_route(page.url, detail_url)
+        relationship, label = control.evaluate_all("""nodes => nodes.length === 1
+            ? [nodes[0].getAttribute('data-isfriend'), nodes[0].innerText.trim()] : [null, null]""") if on_detail else (None, None)
+        state.save_json(receipt.with_suffix(".open-timeout.json"), {
+            "path": url.path[:160] if official else None,
+            "chat_query_keys": sorted({"id", "jobId"} & set(parse_qs(url.query))) if official else [],
+            "relationship": relationship if relationship in {"true", "false"} else None,
+            "control_label": label if label in {"立即沟通", "继续沟通"} else None,
+            "has_dialog": on_detail and page.locator(
+                "[role='dialog']:visible, [aria-modal='true']:visible, .dialog-wrap:visible, .greet-pop:visible").count() > 0,
+            "responses": responses,
+            "observed_at": rounds.utc_now(),
+        })
+        raise BrowserWorkError("boss_open_not_confirmed", "Boss did not confirm opening the approved conversation.",
+                               automatic_retry_allowed=False)
+
     def execute(self, work, *, may_act):
         action = work["action"]
         if action == "inspect_session":
@@ -308,13 +410,7 @@ class BossDelivery:
             return self._send(work, may_act)
         if action == "open_communication":
             if may_act and not self.friend:
-                from jobagent.application.playwright_work import receipt_path
-                from jobagent.infra import rounds, state
-                self._account()
-                state.save_json(receipt_path(work["work_id"]).with_suffix(".preflight.json"),
-                    {"binding": work["binding"], "nonce": work["nonce"], "recruiter_id": self.identity["recruiter_id"],
-                     "observed_at": rounds.utc_now()})
-                self.page.locator(".job-banner .btn-startchat:visible").click()
+                self._open_communication(work)
             self._message_page(work)
             observed = self._conversation(work)
             return {"outcome": "success", "evidence": {**self.identity, **observed,

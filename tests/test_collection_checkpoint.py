@@ -258,3 +258,35 @@ def test_valid_signature_without_request_binding_cannot_resume(app_context, monk
     with pytest.raises(protocol.ProtocolError, match="request binding is missing"):
         app.run_discover("liepin", page_delay=0)
     assert path.read_bytes() == before
+
+
+def test_boss_unreadable_page_preserves_request_without_automatic_retry(app_context, monkeypatch):
+    from tests.test_boss_platform_boundary import BossFailedApiSearchDriver
+
+    app, signed_plan, sign = app_context
+    starts = []
+    driver = BossFailedApiSearchDriver({"ok": False, "error": "CDP 请求超时"})
+
+    def start(**kwargs):
+        starts.append(kwargs["request_id"])
+        payload = signed_plan(kwargs["request_id"])
+        payload.pop("signature")
+        payload.update(platform="boss", queries=[
+            {"keyword": "产品经理", "city": "杭州", "page_limit": 1}])
+        return sign(payload)
+
+    monkeypatch.setattr(app.cloud_client, "discovery_start", start)
+    monkeypatch.setattr("jobagent.drivers.boss.create_driver", lambda **kwargs: driver)
+    monkeypatch.setattr(app, "_decision_result", lambda *args, **kwargs: pytest.fail("no paid matching"))
+    for _ in range(2):  # Explicit caller resumes; the failure itself must not loop.
+        with pytest.raises(discovery.CollectionError) as error:
+            app.run_discover("boss", page_delay=0)
+        assert error.value.code == "boss_search_page_unavailable"
+        assert error.value.details["request_preserved"] is True
+        assert error.value.details["retryable"] is False
+        assert error.value.details["requires_user_action"] is True
+        assert error.value.details["billing_status"] == "not_charged"
+        assert error.value.details["next_suggested"] == "jobagent browser diagnose --platform boss"
+    assert len(set(starts)) == 1
+    assert storage.load_pending_start("boss")["request_id"] == starts[0]
+    assert len(driver.api_calls) == len(driver.snapshot_calls) == 2

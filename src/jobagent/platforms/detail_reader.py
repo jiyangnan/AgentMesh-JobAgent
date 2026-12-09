@@ -1,4 +1,4 @@
-"""Bounded detail reads, without navigating the user's collection tab."""
+"""Bounded detail reads; default collection never navigates the user's tab."""
 from __future__ import annotations
 
 import json
@@ -55,14 +55,24 @@ class _DetailHTML(HTMLParser):
 
 def _background_detail(reader, platform, url):
     result = reader.read_detail_document(url)
+    metadata = {"request_preserved": True}
+    status = result.get("http_status")
+    if type(status) is int and 100 <= status <= 599:
+        metadata["http_status"] = status
     if result.get("error"):
         code = result["error"]
         if code == "detail_user_action_required":
             raise CollectionError(code, "Platform login or verification interrupted read-only collection",
                 user_prompt="平台要求登录或安全验证，请在当前专用 Chrome 检查，随后继续同一 Discover。",
-                details={"requires_user_action": True, "retryable": False, "request_preserved": True})
+                details={**metadata, "requires_user_action": True, "retryable": False})
         raise CollectionError(code, "Background detail read paused; no page navigation was attempted",
-            details={"retryable": True, "request_preserved": True})
+            details={**metadata, "retryable": True})
+    if result.get("unavailable"):
+        code = {"size_limit": "detail_document_too_large", "removed": "detail_job_removed",
+                "redirect": "detail_document_redirected", "unsupported_content": "detail_document_unsupported"}
+        raise CollectionError(code.get(result["unavailable"], "detail_document_unavailable"),
+            "The detail document could not be read; preserved candidates were not changed",
+            details={**metadata, "retryable": False})
     parser = _DetailHTML(platform)
     parser.feed(str(result.get("html") or ""))
     text = " ".join(parser.body)
@@ -106,6 +116,8 @@ def read_detail(reader, platform, item):
         raise ValueError("Only the signed official job detail URL can be read")
     if platform == "boss" and callable(getattr(reader, "read_boss_detail", None)):
         return _validated_detail(platform, item, reader.read_boss_detail(item))
+    if platform == "51job" and "51job" in getattr(reader, "rendered_detail_platforms", ()):
+        return _validated_detail(platform, item, reader.read_rendered_detail(url))
     if callable(getattr(reader, "read_detail_document", None)):
         value = _background_detail(reader, platform, url)
         return _validated_detail(platform, item, value)

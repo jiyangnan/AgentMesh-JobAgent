@@ -701,3 +701,80 @@ def test_boss_send_flow_recovers_matching_draft_from_login_dialog():
         "inspect_chat_editor",
         "recover_draft_delivery",
     ]
+
+
+@pytest.mark.parametrize("snapshot", [
+    {"ok": False, "error": "CDP 请求超时: Runtime.evaluate"},
+    {"ok": False, "error": "Failed to fetch"},
+    {"ok": True, "cards": []},
+    {"raw": "invalid JSON"},
+])
+def test_transport_fallback_without_rejection_is_not_platform_rejection(snapshot):
+    driver = BossFailedApiSearchDriver(snapshot)
+    plan = {"platform": "boss", "candidate_limit": 10,
+            "queries": [{"keyword": "产品经理", "city": "深圳", "page_limit": 1}]}
+    with pytest.raises(CollectionError) as error:
+        collect_from_search_plan(plan, driver=driver, page_delay=0)
+    assert error.value.code == "boss_search_page_unavailable"
+    assert "页面已就绪" in error.value.user_prompt
+    assert len(driver.api_calls) == len(driver.snapshot_calls) == 1
+    if snapshot.get("error"):
+        assert snapshot["error"] in str(error.value)
+
+
+def test_open_failure_without_rejection_is_not_platform_rejection():
+    driver = BossFallbackSearchDriver({})
+    def unavailable_api(_url):
+        raise RuntimeError("Failed to fetch")
+    driver.api_fetch = unavailable_api
+    driver.open_url_in_new_tab = lambda *_args, **_kwargs: {
+        "ok": False, "error": "CDP 请求超时: Page.navigate"}
+    with pytest.raises(UserActionRequiredError) as error:
+        BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600")
+    assert error.value.code == "boss_search_page_unavailable"
+    assert "Page.navigate" in str(error.value)
+    assert not driver.snapshot_scripts
+
+
+def test_missing_visible_driver_after_transport_failure_is_not_rejection():
+    driver = BossSearchDriver()
+    def unavailable_api(_url):
+        raise RuntimeError("Failed to fetch")
+    driver.api_fetch = unavailable_api
+    with pytest.raises(UserActionRequiredError) as error:
+        BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600")
+    assert error.value.code == "boss_search_page_unavailable"
+
+
+def test_confirmed_api_rejection_is_preserved_if_visible_recovery_fails():
+    driver = BossSnapshotSearchDriver({"ok": False, "error": "CDP 请求超时"})
+    with pytest.raises(PlatformEnvironmentRejectedError) as error:
+        BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600")
+    assert error.value.upstream_code == 37
+
+
+@pytest.mark.parametrize("snapshot,expected", [
+    ({"environmentRejected": True}, PlatformEnvironmentRejectedError),
+    ({"verificationRequired": True}, UserActionRequiredError),
+    ({"loginRequired": True}, LoginRequiredError),
+])
+def test_transport_failure_does_not_override_explicit_page_protection(snapshot, expected):
+    driver = BossFailedApiSearchDriver(snapshot)
+    with pytest.raises(expected):
+        BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600")
+
+
+def test_visible_confirmed_empty_result_is_not_an_unreadable_page():
+    driver = BossFailedApiSearchDriver({"ok": True, "cards": [], "noResults": True})
+    assert BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600") == []
+
+
+def test_actual_cloud_logged_out_cards_are_stopped_by_product_quality_gate():
+    fixture = FIXTURE.parent / "cloud_logged_out_cards.json"
+    snapshot = json.loads(fixture.read_text(encoding="utf-8"))["snapshot"]
+    assert snapshot["loginRequired"] is False
+    assert len(snapshot["cards"]) == 10
+    driver = BossFailedApiSearchDriver(snapshot)
+    with pytest.raises(LoginRequiredError):
+        BossDataDriver(driver=driver).fetch_jobs("产品经理", "101280600")
+    assert len(driver.api_calls) == len(driver.snapshot_calls) == 1

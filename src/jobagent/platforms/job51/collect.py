@@ -269,10 +269,10 @@ def _job_dedupe_key(job: Job, raw: dict[str, Any]) -> str:
 
 
 def _snapshot_failure(snapshot: dict[str, Any]) -> str:
-    if snapshot.get("invalidCardCount"):
-        return "job51_card_coverage_incomplete"
     if snapshot.get("loginRequired"):
         return "job51_login_required"
+    if snapshot.get("invalidCardCount"):
+        return "job51_card_coverage_incomplete"
     if snapshot.get("ok") is False:
         return str(snapshot.get("error") or "job51_snapshot_failed")
     if "pageReady" in snapshot and not snapshot.get("pageReady"):
