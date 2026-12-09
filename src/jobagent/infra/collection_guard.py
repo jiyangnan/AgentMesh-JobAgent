@@ -7,6 +7,7 @@ budget when they use the same browser profile. No job or credential is stored.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -22,6 +23,7 @@ MIN_INTERVAL_SECONDS = min(READ_INTERVAL_SECONDS)
 WINDOW_SECONDS = 60.0
 MAX_REQUESTS_PER_WINDOW = 20
 RECOVERY_DELAY_SECONDS = 300.0
+_LOCAL_PREFLIGHT_FAILURE = "boss_page_client_unavailable"
 
 
 def _error(code, message, **details):
@@ -133,7 +135,10 @@ class CollectionGuard:
     def block(self, code, *, upstream_code=None):
         """Record an already-observed rejection without accessing the browser."""
         with self._lock():
-            self._record_block(self._load(), code, upstream_code)
+            data = self._load()
+            if data.get("blocked") or data.get("suspension") or data.get("inflight"):
+                raise self._blocked_error(data)
+            self._record_block(data, code, upstream_code)
 
     def suspend(self, reason):
         """Hold live testing without clearing requests, rejection or business state.
@@ -201,6 +206,8 @@ class CollectionGuard:
             if not data.get("blocked") and not data.get("inflight"):
                 return {"already_available": True}
             blocked = data.get("blocked") or {}
+            if blocked.get("code") == _LOCAL_PREFLIGHT_FAILURE:
+                raise self._blocked_error(data)
             if time.time() < float(blocked.get("not_before") or 0):
                 raise self._blocked_error(data)
             observed = check_page()
@@ -212,7 +219,48 @@ class CollectionGuard:
             state.save_json(self.path, data)  # Never reset the rolling request budget on resume.
             return {"already_available": False}
 
+    def recover_local_preflight(self, *, confirmed, operator, check_page):
+        """Release an audited local readiness failure after an official-page check."""
+        if confirmed is not True or not isinstance(operator, str) or not operator.strip():
+            raise _error("collection_technical_recovery_confirmation_required",
+                         "Specify the recovery operator and explicitly confirm the technical recovery.")
+        with self._lock():
+            data = self._load()
+            blocked = data.get("blocked") or {}
+            blocked_error = self._blocked_error(data)
+            if (data.get("suspension") or data.get("inflight")
+                    or blocked.get("code") != _LOCAL_PREFLIGHT_FAILURE
+                    or "upstream_code" not in blocked or blocked["upstream_code"] is not None
+                    or blocked_error.details.get("requires_technical_recovery") is not True):
+                raise blocked_error
+            if time.time() < blocked["not_before"]:
+                raise blocked_error
+            observed = check_page()
+            if (observed.get("ready_for_platform_work") is not True
+                    or observed.get("verification_required") is not False
+                    or observed.get("workbench_reader_ready") is not True):
+                raise blocked_error
+            recoveries = data.get("technical_recoveries", [])
+            if not isinstance(recoveries, list):
+                raise _error("collection_read_state_invalid", "Preserve the unreadable technical recovery history.",
+                             requires_technical_recovery=True)
+            digest = hashlib.sha256(json.dumps(blocked, sort_keys=True).encode()).hexdigest()
+            recovery = {"previous_block_sha256": digest, "reason": blocked["code"],
+                        "blocked_at": blocked.get("at"), "at": time.time(), "operator": operator.strip()}
+            data["technical_recoveries"] = [*recoveries, recovery]
+            del data["blocked"]
+            state.save_json(self.path, data)
+            return {"technical_recovery": recovery}
+
 
 def boss_guard():
     from jobagent.drivers.boss.chrome_manager import ChromeInstanceManager
     return CollectionGuard(ChromeInstanceManager().user_data_dir)
+
+
+def recover_workbench_preflight(*, confirmed, operator):
+    """Operator entry point for technical recovery in the dedicated Workbench browser."""
+    from jobagent.infra.browser_diagnostics import diagnose_browser
+
+    return boss_guard().recover_local_preflight(confirmed=confirmed, operator=operator,
+        check_page=lambda: diagnose_browser("boss", check_workbench_reader=True))

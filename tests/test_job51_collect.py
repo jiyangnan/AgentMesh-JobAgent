@@ -21,6 +21,14 @@ class FakeDriver:
         return {"raw": json.dumps(state, ensure_ascii=False)}
 
 
+def test_explicit_login_prompt_is_reported_before_unbound_cards():
+    state = {"ok": True, "pageReady": True, "loginRequired": True, "loginPromptPresent": True,
+             "invalidCardCount": 1, "cards": [{"jobId": "unusable"}]}
+    result = Job51ReadOnlyCollector(FakeDriver([state])).collect("产品经理", city="深圳")
+    assert not result.ok and result.error == "job51_login_required"
+    assert result.jobs == []
+
+
 def test_job51_collect_waits_past_javascript_placeholder(monkeypatch):
     monkeypatch.setattr("jobagent.platforms.job51.collect.time.sleep", lambda _seconds: None)
     driver = FakeDriver(

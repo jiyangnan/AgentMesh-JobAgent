@@ -11,7 +11,7 @@ import json
 import math
 import time
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from jobagent.infra.platform_tabs import (
     adopt_platform_tab_target,
@@ -659,6 +659,32 @@ class CDPBossDriver(BossActionDriver):
         return all(current_query.get(key) == value for key, value in target_query.items())
 
     @staticmethod
+    def _same_liepin_search_url(current_url: str, target_url: str) -> bool:
+        """Allow Liepin to omit defaults without accepting a different search."""
+        current, target = urlsplit(current_url), urlsplit(target_url)
+        if (current.scheme, current.netloc, current.path.rstrip("/")) != (
+            target.scheme, target.netloc, target.path.rstrip("/")
+        ):
+            return False
+        actual = parse_qs(current.query, keep_blank_values=True)
+        requested = parse_qs(target.query, keep_blank_values=True)
+        if actual.get("key") != requested.get("key"):
+            return False
+        city_keys = ("dq", "city")
+        requested_cities = {tuple(requested.pop(key)) for key in city_keys if key in requested}
+        if requested_cities:
+            actual_cities = {tuple(actual[key]) for key in city_keys if key in actual}
+            if len(requested_cities) != 1 or actual_cities != requested_cities:
+                return False
+        optional_if_missing = {"sfrom", "scene"}
+        if requested.get("currentPage") == ["0"]:
+            optional_if_missing.add("currentPage")
+        if requested.get("pageSize") == ["40"]:
+            optional_if_missing.add("pageSize")
+        return all(actual.get(key) == value or (key in optional_if_missing and key not in actual)
+                   for key, value in requested.items())
+
+    @staticmethod
     def _decode_snapshot_result(result: dict[str, Any]) -> dict[str, Any]:
         value = result.get("result", {}).get("value")
         if isinstance(value, dict):
@@ -956,21 +982,9 @@ class CDPBossDriver(BossActionDriver):
                         "hasChatEntry": bool(info.get("hasChatEntry")),
                     }
             elif is_liepin_search:
-                snapshot_js = r"""
-                (function(){
-                  var body = document.body
-                    ? (document.body.innerText || document.body.textContent || '')
-                    : '';
-                  return JSON.stringify({
-                    url: location.href || '',
-                    title: document.title || '',
-                    readyState: document.readyState || '',
-                    jobLinkCount: document.querySelectorAll('a[href*="/job/"], a[href*="/a/"]').length,
-                    noResults: /非常抱歉[\s\S]{0,40}(暂时没有|暂无).*职位/.test(body),
-                    loginRequired: /登录|注册/.test((document.title || '') + '\n' + body.slice(0, 160))
-                  });
-                })()
-                """
+                from jobagent.platforms.liepin.selectors import build_liepin_search_observation_script
+
+                snapshot_js = build_liepin_search_observation_script()
                 info = {}
                 stable_hits = 0
                 required_hits = 1 if reused else 2
@@ -984,7 +998,7 @@ class CDPBossDriver(BossActionDriver):
                         verification = self._liepin_verification_result(info)
                         if verification is not None:
                             return verification
-                        navigated = self._same_search_url(
+                        navigated = self._same_liepin_search_url(
                             str(info.get("url") or ""),
                             url,
                         )

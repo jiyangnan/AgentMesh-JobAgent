@@ -17,7 +17,10 @@ class CollectionReader:
         "capture_platform_target_state", "adopt_platform_target_transition",
         "dismiss_javascript_dialog"})
 
-    def __init__(self, platform="boss", *, driver=None):
+    def __init__(self, platform="boss", *, driver=None, rendered_detail_platforms=()):
+        self.rendered_detail_platforms = frozenset(rendered_detail_platforms)
+        if self.rendered_detail_platforms - {"51job"}:
+            raise ValueError("Only explicit 51JOB rendered detail reads are supported")
         from jobagent.drivers.boss.chrome_manager import ChromeInstanceManager
         from jobagent.infra.collection_guard import CollectionGuard
         manager = driver.manager if driver is not None else ChromeInstanceManager()
@@ -44,22 +47,34 @@ class CollectionReader:
                 or parsed.netloc != "www.zhipin.com"
                 or parsed.path != "/wapi/zpgeek/search/joblist.json"):
             raise ValueError("Only the authenticated read-only job-list request is permitted")
-        from jobagent.drivers.boss.page_reader import request_json
+        return self._read_boss_json("list", url)
+
+    def _read_boss_json(self, kind, url):
+        from jobagent.drivers.boss.page_reader import request_json, wait_for_workbench_page
+        from jobagent.platforms.discovery import CollectionError
+
         if self._boss_guard is None:
             raise ValueError("Boss reads require a Boss profile guard")
-        return self._boss_guard.call("list", lambda: request_json(self._reader.cdp, url))
+        if getattr(self._reader, "track_round", True) is False:
+            self._boss_guard.assert_available()
+            try:
+                wait_for_workbench_page(self._reader.cdp)
+            except CollectionError as error:
+                if error.code == "boss_verification_required":
+                    self._boss_guard.block(error.code)
+                raise
+        return self._boss_guard.call(kind, lambda: request_json(self._reader.cdp, url))
 
     def read_boss_detail(self, item):
-        from jobagent.drivers.boss.page_reader import request_json
-        from jobagent.platforms.discovery import CollectionError
         from jobagent.platforms.detail_reader import detail_url_allowed
+        from jobagent.platforms.discovery import CollectionError
         if self.platform != "boss" or not detail_url_allowed("boss", item.get("url", "")):
             raise ValueError("Only a signed Boss detail can be read")
         if not item.get("security_id"):
             raise CollectionError("boss_detail_context_missing", "The preserved candidate lacks detail request context",
                 details={"retryable": False, "request_preserved": True})
         url = "https://www.zhipin.com/wapi/zpgeek/job/detail.json?" + urlencode({"securityId": item["security_id"]})
-        result = self._boss_guard.call("detail", lambda: request_json(self._reader.cdp, url))
+        result = self._read_boss_json("detail", url)
         info = (result.get("zpData") or {}).get("jobInfo") or {}
         if str(info.get("encryptId") or "") != item["id"]:
             raise CollectionError("detail_identity_mismatch", "Detail response does not match the signed job")
@@ -79,6 +94,9 @@ class CollectionReader:
         from jobagent.platforms.detail_reader import detail_url_allowed
         if not detail_url_allowed(self.platform, url):
             raise ValueError("Only an official job detail document can be read")
+        # Modern Zhilian pages embed the description in a larger HTML payload.
+        # Keep the smaller bound for every other platform.
+        max_bytes = 4194304 if self.platform == "zhilian" else 1048576
         script = """(async () => {
           const url = DETAIL_URL;
           if (location.origin !== new URL(url).origin)
@@ -89,11 +107,12 @@ class CollectionReader:
             const response = await fetch(url, {method:'GET', credentials:'same-origin',
               redirect:'manual', signal:controller.signal});
             if ([401,403,429].includes(response.status))
-              return {error:'detail_user_action_required'};
+              return {error:'detail_user_action_required', http_status:response.status};
             if (response.type === 'opaqueredirect')
               return {url, html:'', unavailable:'redirect'};
-            if ([404,410].includes(response.status)) return {url,html:'',unavailable:'removed'};
-            if (!response.ok) return {error:'detail_transport_failed'};
+            if ([404,410].includes(response.status))
+              return {url,html:'',unavailable:'removed',http_status:response.status};
+            if (!response.ok) return {error:'detail_transport_failed',http_status:response.status};
             if (!response.headers.get('content-type')?.includes('text/html'))
               return {url,html:'',unavailable:'unsupported_content'};
             const stream = response.body.getReader(), decoder = new TextDecoder();
@@ -102,14 +121,14 @@ class CollectionReader:
               const part = await stream.read();
               if (part.done) break;
               bytes += part.value.byteLength;
-              if (bytes > 1048576) { await stream.cancel(); return {url,html:'',unavailable:'size_limit'}; }
+              if (bytes > MAX_DOCUMENT_BYTES) { await stream.cancel(); return {url,html:'',unavailable:'size_limit'}; }
               html += decoder.decode(part.value, {stream:true});
             }
             html += decoder.decode();
             return {url:response.url, html, bytes};
           } catch (error) { return {error:'detail_transport_failed'}; }
           finally { clearTimeout(timer); }
-        })()""".replace("DETAIL_URL", json.dumps(url))
+        })()""".replace("MAX_DOCUMENT_BYTES", str(max_bytes)).replace("DETAIL_URL", json.dumps(url))
         # CollectionReader construction already bound the dedicated tab. Do
         # not call a navigation helper here, even when this fetch fails.
         result = self._reader.cdp.evaluate(script, await_promise=True, timeout=12)
@@ -118,9 +137,15 @@ class CollectionReader:
             return {"error": "detail_transport_failed"}
         return value
 
+    def read_rendered_detail(self, url):
+        if self.platform != "51job" or "51job" not in self.rendered_detail_platforms:
+            raise ValueError("Rendered detail navigation was not explicitly enabled")
+        from jobagent.drivers.rendered_detail import read_rendered_51job
+        return read_rendered_51job(self._reader.cdp, url)
+
     def open_url_in_new_tab(self, url, wait_seconds=3):
-        from jobagent.platforms.detail_reader import detail_url_allowed
         from jobagent.infra.platform_tabs import platform_for_url
+        from jobagent.platforms.detail_reader import detail_url_allowed
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or parsed.port not in {None, 443}
                 or parsed.username or parsed.password or platform_for_url(url) != self.platform):

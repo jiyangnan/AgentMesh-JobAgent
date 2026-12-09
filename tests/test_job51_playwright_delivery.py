@@ -17,7 +17,7 @@ def test_official_exact_history_identity_only(url):
 def fixture(runtime,monkeypatch,tmp_path):
     monkeypatch.setattr(state,'STATE_DIR',tmp_path)
     monkeypatch.setattr('jobagent.application.playwright_work.pace',lambda _:None)
-    facts={'submits':0,'missing_receipt':False,'wrong_resume':False,'multiple_resumes':False,'account':'测试账号','history_pages':[],'delayed_resume_account':False}
+    facts={'submits':0,'missing_receipt':False,'wrong_resume':False,'multiple_resumes':False,'account':'测试账号','history_pages':[],'delayed_resume_account':False,'delayed_job_account':False}
     today=datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
     def row(identifier,title,reference):
         return f'<div class="e"><a class="zhn" href="https://jobs.51job.com/all/{identifier}.html">{title}</a><a class="gs">测试公司</a><div class="rq"><span>{today}</span></div><div class="jl"><span>{reference}</span></div></div>'
@@ -26,7 +26,10 @@ def fixture(runtime,monkeypatch,tmp_path):
         if u.hostname=='jobs.51job.com' and u.path=='/fixture-submit':
             facts['submits']+=1;request.fulfill(json={'ok':True});return
         if u.hostname=='jobs.51job.com':
-            body=f'<span class="name-span">{facts["account"]}</span><div class="tHjob"><h1>数据产品经理</h1></div><a class="com_name">测试公司</a><div class="jobapply-wrapper"><div class="apply-btn-new" id="1000" onclick="fetch(\'/fixture-submit\')">立即投递</div></div>'
+            initial='创建简历' if facts['delayed_job_account'] else facts['account']
+            body=f'<span class="name-span">{initial}</span><div class="tHjob"><h1>数据产品经理</h1></div><a class="com_name">测试公司</a><div class="jobapply-wrapper"><div class="apply-btn-new" id="1000" onclick="fetch(\'/fixture-submit\')">立即投递</div></div>'
+            if facts['delayed_job_account']:
+                body+=f'<script>setTimeout(()=>document.querySelector(".name-span").textContent={facts["account"]!r},250)</script>'
         elif u.hostname=='www.51job.com':
             body='<span class="name-span">测试账号</span><ul class="resumeOptions"><li class="active" title="我的简历1">我的简历1</li>'
             if facts['multiple_resumes']:body+='<li title="另一简历">另一简历</li>'
@@ -119,6 +122,16 @@ def test_resume_header_hydration_waits_without_reloading_or_submitting(chrome,mo
         facts,work=fixture(runtime,monkeypatch,tmp_path)
         facts['delayed_resume_account']=True
         adapter=Job51Delivery(runtime);adapter.prepare(work)
+        assert adapter.preflight['resume_reference']=='我的简历1'
+        assert facts['submits']==0
+
+
+def test_job_detail_placeholder_header_hydrates_before_history_check(chrome,monkeypatch,tmp_path):
+    with PlaywrightRuntime(chrome) as runtime:
+        facts,work=fixture(runtime,monkeypatch,tmp_path)
+        facts['delayed_job_account']=True
+        adapter=Job51Delivery(runtime);adapter.prepare(work)
+        assert adapter.identity['account_label']=='测试账号'
         assert adapter.preflight['resume_reference']=='我的简历1'
         assert facts['submits']==0
 

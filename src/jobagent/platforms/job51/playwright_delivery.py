@@ -11,6 +11,7 @@ from jobagent.infra.browser_work import BrowserWorkError
 
 HISTORY_URL = 'https://i.51job.com/userset/my_apply.php'
 RESUME_URL = 'https://www.51job.com/resume/center'
+ACCOUNT_PLACEHOLDERS = frozenset({'创建简历', '登录', '注册', '登录/注册', '正在加载'})
 
 
 def job_identity(url):
@@ -31,6 +32,18 @@ def unique_text(page, selector):
     if node.count()!=1 or not node.inner_text().strip():
         raise BrowserWorkError('job51_identity_ambiguous','The visible job, account or resume identity is ambiguous.')
     return node.inner_text().strip()
+
+
+def hydrated_account(page, *, timeout_seconds=5.0):
+    """Wait past 51Job's pre-hydration placeholder header (e.g. '创建简历') before binding account identity."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        label = unique_text(page, '.name-span')
+        if label not in ACCOUNT_PLACEHOLDERS:
+            return label
+        if time.monotonic() >= deadline:
+            raise BrowserWorkError('job51_identity_ambiguous', 'The authenticated 51Job account header did not finish hydrating.')
+        page.wait_for_timeout(200)
 
 
 def read_history(runtime, work, account_label, *, refresh=False):
@@ -145,7 +158,7 @@ class Job51Delivery:
         self.page=self.runtime.job_page(target)
         if work['action']=='inspect_session':
             self.page.locator('.resumeOptions > li').first.wait_for(state='visible')
-        account=unique_text(self.page,'.name-span')
+        account=hydrated_account(self.page)
         expected=self.runtime.session.get('accounts',{}).get('51job')
         if expected and account!=expected:
             raise BrowserWorkError('playwright_account_changed','The visible platform account changed; no action was issued.')

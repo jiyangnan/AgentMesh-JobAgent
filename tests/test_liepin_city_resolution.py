@@ -351,7 +351,7 @@ class DynamicCityDriver:
                 query = _query_from_url(self.current_url)
                 return _evidence(self.city, self.code, query, url=self.current_url)
             return {"ok": False}
-        if "placeholder" in script and "button" in script:
+        if "button: buttons.length ? buttons[0] : null" in script:
             query = _query_from_url(self.current_url)
             return {
                 "ok": True,

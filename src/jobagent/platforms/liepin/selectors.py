@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-LIEPIN_SELECTOR_VERSION = "2026-10-22.2"
+import json
+
+from .city_resolver import BUNDLED_CITY_CODES
+
+LIEPIN_SELECTOR_VERSION = "2026-12-09.0"
 
 LIEPIN_CARD_SELECTORS: tuple[str, ...] = (
     "[data-job-id]",
@@ -13,6 +17,61 @@ LIEPIN_CARD_SELECTORS: tuple[str, ...] = (
     ".sojob-item-main",
     "li",
 )
+
+LIEPIN_SEARCH_IDENTITY_JS = r"""
+      const liepinDetailLinks = 'a[href*="/job/"], a[href*="/a/"]';
+      const liepinSplitCard = '.job-card-pc-container.search-job-card';
+      function liepinJobIdentity(card) {
+        const redesigned = card.classList?.contains('search-job-card')
+          && card.classList.contains('job-card-pc-container');
+        const link = card.tagName === 'A' ? card : card.querySelector(liepinDetailLinks);
+        let href = link?.getAttribute('href');
+        if (!href && redesigned && card.getClientRects().length) {
+          // The split results view uses div cards. Its own bound record
+          // supplies the public link, including the enterprise/headhunter route.
+          const binding = Object.getOwnPropertyNames(card).find(k => k.startsWith('__reactInternalInstance$'));
+          const owner = binding && Object.getOwnPropertyDescriptor(card, binding)?.value?.return;
+          href = owner?.memoizedProps?.item?.card?.job?.link;
+        }
+        if (typeof href !== 'string' || !href) return null;
+        try {
+          const url = new URL(href, location.origin);
+          if (url.origin !== 'https://www.liepin.com' || url.username || url.password) return null;
+          const route = url.pathname.match(/^\/(?:job|a)\/([A-Za-z0-9_-]+)\.shtml$/);
+          return route ? {url:url.href, id:route[1], link, redesigned} : null;
+        } catch (error) { return null; }
+      }
+      function liepinJobLinkCount() {
+        const elements = document.querySelectorAll(liepinDetailLinks + ', ' + liepinSplitCard);
+        const ids = [...elements].map(el => liepinJobIdentity(el)?.url).filter(Boolean);
+        return new Set(ids).size;
+      }
+      function liepinHasCardContainers() {
+        return document.querySelectorAll(
+          '.jobCardPcContainer, .job-card-pc-container, .job-card, .sojob-item-main'
+        ).length > 0;
+      }
+"""
+
+
+def build_liepin_search_observation_script() -> str:
+    """Read the official search page's rendered results without interacting."""
+    return r"""
+    (function(){
+      __LIEPIN_SEARCH_IDENTITY__
+      const body = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+      const jobLinkCount = liepinJobLinkCount();
+      return JSON.stringify({
+        url: location.href || '',
+        title: document.title || '',
+        readyState: document.readyState || '',
+        jobLinkCount,
+        noResults: !jobLinkCount && !liepinHasCardContainers()
+          && /非常抱歉[\s\S]{0,40}(暂时没有|暂无).*职位/.test(body),
+        loginRequired: /登录|注册/.test((document.title || '') + '\n' + body.slice(0, 160))
+      });
+    })()
+    """.replace("__LIEPIN_SEARCH_IDENTITY__", LIEPIN_SEARCH_IDENTITY_JS)
 
 
 def build_liepin_city_controls_script() -> str:
@@ -32,24 +91,48 @@ def build_liepin_city_controls_script() -> str:
       const subscriptionQuery = split >= 0 ? scope.slice(0, split).trim() : '';
       const selected = selection ? selection[1].trim().split(/\s+/).map(normalize) : [];
       const modernSelected = Boolean(subscriptionCity && selected.includes(subscriptionCity));
+      const visible = el => {
+        const style = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden'
+          && Number(style.opacity || 1) > 0 && rect.width > 0 && rect.height > 0;
+      };
+      const cityPills = [...document.querySelectorAll('.search-jobs-redesign-filter button.city-pill')]
+        .filter(visible);
+      const splitCity = cityPills.length === 1 ? normalize(cityPills[0].innerText) : '';
+      const cityCodes = __BUNDLED_CITY_CODES__;
       let urlCode = '';
+      let splitCode = '';
       try {
         const params = new URL(location.href).searchParams;
         const city = params.get('city') || '';
         const area = params.get('dq') || '';
         if (modernSelected && /^\d+$/.test(city) && city === area
             && params.get('key') === subscriptionQuery) urlCode = city;
-      } catch (error) { urlCode = ''; }
+        if (splitCity && /^\d+$/.test(city) && city === area && cityCodes[splitCity] === city
+            && ['city', 'dq', 'key'].every(key => params.getAll(key).length === 1)) {
+          const inputs = [...document.querySelectorAll('input[type="text"][placeholder="搜索职位、公司"]')]
+            .filter(visible);
+          const query = inputs.length === 1 ? inputs[0].value.trim() : '';
+          if (query && params.get('key') === query) splitCode = city;
+        }
+      } catch (error) {}
+      const oldCity = normalize(dq && dq.getAttribute('data-name'))
+        || (modernSelected ? subscriptionCity : '');
+      const oldCode = String(dq && (dq.value || dq.getAttribute('value')) || '').trim() || urlCode;
+      // A partially present legacy filter may disagree with the visible split view.
+      const useSplitFilter = Boolean(splitCode && !dq && !selection && !subscription);
       return {
-        controlCity: normalize(dq && dq.getAttribute('data-name'))
-          || (modernSelected ? subscriptionCity : ''),
-        controlCode: String(dq && (dq.value || dq.getAttribute('value')) || '').trim() || urlCode,
+        controlCity: oldCity || (useSplitFilter ? splitCity : ''),
+        controlCode: oldCode || (useSplitFilter ? splitCode : ''),
         visibleCity: subscriptionCity,
         subscriptionQuery,
-        cityFilterConflict: Boolean(selection && subscriptionCity && !modernSelected)
+        cityFilterConflict: Boolean((selection && subscriptionCity && !modernSelected)
+          || cityPills.length > 1 || (splitCity && oldCity && splitCity !== oldCity)
+          || (splitCode && oldCode && splitCode !== oldCode))
       };
     })()
-    """
+    """.replace("__BUNDLED_CITY_CODES__", json.dumps(BUNDLED_CITY_CODES, ensure_ascii=False))
 
 
 def build_liepin_snapshot_script(limit: int = 20) -> str:
@@ -60,12 +143,12 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
       const limit = {int(limit)};
       const selectorVersion = '{LIEPIN_SELECTOR_VERSION}';
       const cardSelectors = {selectors!r};
-      const detailLinks = 'a[href*="/job/"], a[href*="/a/"]';
+      {LIEPIN_SEARCH_IDENTITY_JS}
       // Prefer complete cards so company/recruiter siblings are retained. Some
       // older layouts expose only a title link inside a list item.
       const candidates = Array.from(new Set([
         ...document.querySelectorAll(cardSelectors),
-        ...Array.from(document.querySelectorAll(detailLinks)).map(link =>
+        ...Array.from(document.querySelectorAll(liepinDetailLinks)).map(link =>
           link.closest(cardSelectors) || link)
       ]));
       const title = document.title || '';
@@ -83,9 +166,7 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
       const loginRequired = /\\/login|passport|account/.test(href) || /登录|账号|passport/i.test(title);
       const seen = new Set();
       const cards = [];
-      const resultCardCount = document.querySelectorAll(
-        '.jobCardPcContainer, .job-card-pc-container, .job-card, .sojob-item-main, a[href*="/job/"], a[href*="/a/"]'
-      ).length;
+      const resultCardCount = liepinJobLinkCount();
       const cityControls = {build_liepin_city_controls_script()};
       function visible(el) {{
         if (!el) return false;
@@ -97,7 +178,7 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
           && rect.width > 0
           && rect.height > 0;
       }}
-      const noResults = resultCardCount === 0
+      const noResults = resultCardCount === 0 && !liepinHasCardContainers()
         && /暂无相关职位|暂时没有合适|没有找到相关职位|未找到相关职位/.test(bodyText.slice(0, 3000));
       const paginationRoots = Array.from(document.querySelectorAll(
         '.ant-pagination, .pagination, .pager, [class*="pagination"]'
@@ -144,10 +225,6 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
       function textOf(el) {{
         return (el && (el.innerText || el.textContent) || '').trim();
       }}
-      function absUrl(href) {{
-        try {{ return new URL(href, location.origin).href; }}
-        catch (e) {{ return href || ''; }}
-      }}
       function cleanLine(line) {{
         return String(line || '').replace(/[【】]/g, '').trim();
       }}
@@ -167,34 +244,12 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
           rejected.weakSignal += 1;
           continue;
         }}
-        // Identity: prefer a child <a> with /job/ href; also accept the
-        // candidate itself when it IS the <a> (Liepin wraps job titles in
-        // <a href="/job/XXX.shtml"> directly, with no inner <a>).
-        let link = el.querySelector(detailLinks);
-        if (!link && el.tagName === 'A') {{
-          const selfHref = el.getAttribute('href') || '';
-          if (/\\/(?:job|a)\\//.test(selfHref)) {{
-            link = el;
-          }}
-        }}
-        const url = link ? absUrl(link.getAttribute('href') || '') : '';
-        let routeIdentity = null;
-        try {{
-          const parsed = new URL(url);
-          if (parsed.protocol === 'https:' && parsed.hostname === 'www.liepin.com'
-              && !parsed.username && !parsed.password && (!parsed.port || parsed.port === '443'))
-            routeIdentity = parsed.pathname.match(/^\\/(?:job|a)\\/([A-Za-z0-9_-]+)\\.shtml$/);
-        }} catch (error) {{ routeIdentity = null; }}
-        const id = el.getAttribute('data-job-id') || el.getAttribute('data-id') || '';
-        if (url && !routeIdentity) {{
-          rejected.missingIdentity += 1;
-          continue;
-        }}
+        const {{url, id, link, redesigned}} = liepinJobIdentity(el) || {{}};
         if (!url && !id) {{
           rejected.missingIdentity += 1;
           continue;
         }}
-        const dedupe = url || id || text.slice(0, 80);
+        const dedupe = url;
         if (seen.has(dedupe)) {{
           rejected.duplicate += 1;
           continue;
@@ -205,7 +260,13 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
           continue;
         }}
         seen.add(dedupe);
-        const salaryIndex = lines.findIndex(x => /k|薪|万|元/i.test(x));
+        // Salary requires a complete amount/unit or explicit negotiable label.
+        // A title containing SDK, 元宇宙 or 薪资 is not compensation evidence.
+        const splitText = selector => redesigned ? textOf(el.querySelector(selector)) : '';
+        const jobTitle = splitText('.search-job-card-name-text')
+          || textOf(link).split('\\n').map(cleanLine).filter(Boolean)[0] || lines[0] || '';
+        const salaryPattern = /^(?:\\d+(?:\\.\\d+)?(?:\\s*(?:k|w|千|万|元)?\\s*[-~至—–]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:k|w|千|万|元)(?:\\s*\\/\\s*(?:月|年|天|日|小时))?(?:\\s*[·•×x]\\s*\\d+\\s*薪)?|(?:薪资)?面议)$/i;
+        const salaryIndex = lines.findIndex(x => x !== jobTitle && salaryPattern.test(x));
         // City extraction (two strategies):
         //   1. Prefer the 【城市-区域】 bracketed pattern Liepin uses on job
         //      cards ("【沈阳-浑南区】", "【上海-黄浦区】", etc.) — this catches
@@ -222,12 +283,12 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
         }}
         const experienceIndex = lines.findIndex(x => /经验|年/.test(x));
         const degreeIndex = lines.findIndex(x => /本科|硕士|博士|大专|学历|统招/.test(x));
-        const salary = salaryIndex >= 0 ? lines[salaryIndex] : '';
-        const city = cityIndex >= 0 ? lines[cityIndex] : '';
+        const salary = splitText('.search-job-card-salary') || (salaryIndex >= 0 ? lines[salaryIndex] : '');
+        const city = splitText('.search-job-card-location') || (cityIndex >= 0 ? lines[cityIndex] : '');
         const experience = experienceIndex >= 0 ? lines[experienceIndex] : '';
         const degree = degreeIndex >= 0 ? lines[degreeIndex] : '';
         const companyStart = Math.max(salaryIndex, experienceIndex, degreeIndex, cityIndex) + 1;
-        const company = lines.find((x, i) =>
+        const company = splitText('.search-job-card-comp-name') || lines.find((x, i) =>
           i >= companyStart
           && x !== lines[0]
           && x !== salary
@@ -237,8 +298,8 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
           && !isNoiseLine(x)
         ) || '';
         cards.push({{
-          jobId: id || (routeIdentity ? routeIdentity[1] : ''),
-          jobTitle: (textOf(link).split('\\n').map(cleanLine).filter(Boolean)[0] || lines[0] || ''),
+          jobId: id,
+          jobTitle,
           salary,
           companyName: company,
           cityName: city,

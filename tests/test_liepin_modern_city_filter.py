@@ -84,3 +84,61 @@ def test_city_route_and_metadata_alone_cannot_verify_search_scope(tmp_path):
         evidence, city="深圳", query=QUERY, expected_route="https://www.liepin.com/city-sz/",
         previous_url="https://www.liepin.com/zhaopin/")
     assert not result["verified"]
+
+
+@pytest.mark.parametrize("builder", [build_liepin_snapshot_script, evidence_script])
+@pytest.mark.parametrize("pills,input_value,query_params,legacy_city,verified", [
+    (["深圳"], QUERY, "&city=050090&dq=050090", "", True),
+    ([], QUERY, "&city=050090&dq=050090", "", False),
+    (["广州"], QUERY, "&city=050090&dq=050090", "", False),
+    (["深圳", "广州"], QUERY, "&city=050090&dq=050090", "", False),
+    (["深圳"], "前端工程师", "&city=050090&dq=050090", "", False),
+    (["深圳"], QUERY, "&city=050090&dq=050020", "", False),
+    (["深圳"], QUERY, "&city=900000&dq=900000", "", False),
+    (["深圳"], QUERY, "&city=050090&dq=050090", "广州", False),
+])
+def test_split_view_requires_the_visible_city_pill_and_search_input(
+    tmp_path, builder, pills, input_value, query_params, legacy_city, verified,
+):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js unavailable for offline DOM-script test")
+    fixture = {
+        "pills": pills,
+        "input": input_value,
+        "url": f"https://www.liepin.com/zhaopin/?key={QUERY}{query_params}",
+        "legacyCity": legacy_city,
+    }
+    harness = "const fixture = " + json.dumps(fixture, ensure_ascii=False) + r""";
+      const bounds = () => ({width: 100, height: 30});
+      const pills = fixture.pills.map(city => ({innerText: city, getBoundingClientRect: bounds}));
+      const key = {value: fixture.input, getAttribute: () => null, getBoundingClientRect: bounds};
+      const dq = fixture.legacyCity
+        ? {value: '050020', getAttribute: attr => attr === 'data-name' ? fixture.legacyCity : null}
+        : null;
+      global.location = {href: fixture.url, origin: 'https://www.liepin.com'};
+      global.document = {
+        title: '【深圳招聘信息_深圳人才网招聘信息】-猎聘',
+        body: {innerText: '暂无相关职位'},
+        querySelector: selector => selector === 'input[name="dq"]' ? dq : null,
+        querySelectorAll: selector => {
+          if (selector === '.search-jobs-redesign-filter button.city-pill') return pills;
+          if (selector === 'input[type="text"][placeholder="搜索职位、公司"]'
+              || selector.includes('input[name="key"]')) return [key];
+          return [];
+        },
+      };
+      global.window = {getComputedStyle: () => ({display: 'block', visibility: 'visible', opacity: 1})};
+    """
+    output = subprocess.run(
+        [node, "-e", harness + "console.log(" + builder() + ");"],
+        text=True, capture_output=True, check=True,
+    )
+    result = json.loads(output.stdout)
+    verification = LiepinCityResolver(tmp_path / "cities.json").verify_evidence(
+        result.get("cityEvidence", result), city="深圳", query=QUERY,
+    )
+    assert verification["verified"] is verified
+    if verified:
+        assert verification["code"] == "050090"
+        assert set(verification["city_sources"]) == {"control", "title"}

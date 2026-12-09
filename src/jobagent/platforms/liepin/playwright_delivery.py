@@ -26,10 +26,11 @@ def control_matches(job_id, control_id) -> bool:
 
 
 class LiepinDelivery:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, managed_attachment_options=None):
         self.runtime = runtime
         self.page = None
         self.identity = None
+        self.managed_attachment_options = managed_attachment_options
 
     def _chat_control(self, job_id):
         controls = self.page.locator('[data-tlg-elem-id="c_pc_job_detail_chat_btn"]')
@@ -41,7 +42,8 @@ class LiepinDelivery:
 
     def _open_chat(self, job_id):
         control = self._chat_control(job_id)
-        for attempt in range(2):
+        managed = self.managed_attachment_options is not None
+        for attempt in range(1 if managed else 2):
             try:
                 # The account dropdown in the header covers the apply box once
                 # the pointer has visited that area, and hovering the chat
@@ -54,7 +56,7 @@ class LiepinDelivery:
                 control.click(timeout=30000)
                 return
             except Exception:
-                if attempt:
+                if managed or attempt:
                     raise
 
     def _account_label(self):
@@ -140,13 +142,17 @@ class LiepinDelivery:
         self.prepared_choice = None
         if work["state"] == "ready" and work["action"] == "submit_resume":
             conversation = self._conversation(work)
+            if self.managed_attachment_options is not None:
+                validate(work, {**self.identity, **conversation})
             dialog, choice = self._resume_dialog(work, may_open=True)
-            from jobagent.application import native_work as native
-            from jobagent.infra import browser_work as store
-            prepared = [w for w in store.list_work(native._binding())
-                        if w["binding"] == work["binding"] and w["action"] == "prepare_resume"
-                        and w["state"] == "closed" and (w.get("result") or {}).get("outcome") == "success"]
-            old_options = prepared[0]["result"]["evidence"]["attachment_options"] if len(prepared) == 1 else []
+            old_options = self.managed_attachment_options
+            if old_options is None:
+                from jobagent.application import native_work as native
+                from jobagent.infra import browser_work as store
+                prepared = [w for w in store.list_work(native._binding())
+                            if w["binding"] == work["binding"] and w["action"] == "prepare_resume"
+                            and w["state"] == "closed" and (w.get("result") or {}).get("outcome") == "success"]
+                old_options = prepared[0]["result"]["evidence"]["attachment_options"] if len(prepared) == 1 else []
             if ({o["reference"] for o in old_options} != {o["reference"] for o in choice["attachment_options"]}
                     or choice["resume_reference"] != work["task"]["resume_reference"]
                     or work["task"].get("submission_mode") != choice["submission_mode"]):
@@ -162,6 +168,8 @@ class LiepinDelivery:
             self.prepared_choice = choice
         if work["state"] == "ready" and work["action"] == "send_greeting":
             conversation = self._conversation(work)
+            if self.managed_attachment_options is not None:
+                validate(work, {**self.identity, **conversation})
             editor = self.page.locator("textarea.im-ui-textarea:visible")
             if conversation["message_state"] == "unknown" or editor.input_value() not in {"", job["cloud_greeting"]}:
                 raise BrowserWorkError("liepin_greeting_precondition_unknown", "Preserve the pending message or existing draft; no send intent was issued.")
@@ -214,12 +222,7 @@ class LiepinDelivery:
                 # A ready submission reopens and verifies all choices afterward.
                 # Liepin nests a visible icon button inside a zero-size outer
                 # Close button. Use the visible icon in that same modal.
-                icon = chooser.locator('.ant-im-modal-close [aria-label="close"]:visible')
-                close = icon if icon.count() == 1 else chooser.locator('button[aria-label="Close"]:visible')
-                if close.count() != 1:
-                    raise BrowserWorkError("liepin_chooser_close_unknown", "The chooser's visible cancel control is unavailable.")
-                close.click()
-                chooser.wait_for(state="hidden")
+                self.close_resume_chooser(chooser)
             # The visible job-card icon opens its actual official detail. Do
             # not infer the job ID from the page underneath the conversation.
             control = root.locator('[aria-label="work"]')
@@ -272,6 +275,14 @@ class LiepinDelivery:
                 "acknowledged_resume_cards": [m["attachment"] for m in snapshot["messages"] if m["attachment"]
                     and m["status"] in {"未读", "已读"} and not m["pending"] and not m["failed"]]}
 
+    def close_resume_chooser(self, chooser):
+        icon = chooser.locator('.ant-im-modal-close [aria-label="close"]:visible')
+        close = icon if icon.count() == 1 else chooser.locator('button[aria-label="Close"]:visible')
+        if close.count() != 1:
+            raise BrowserWorkError("liepin_chooser_close_unknown", "The chooser's visible cancel control is unavailable.")
+        close.click()
+        chooser.wait_for(state="hidden")
+
     def _resume_dialog(self, work, *, may_open):
         dialog = self.page.get_by_role("dialog").filter(has_text="选择附件简历")
         if dialog.count() == 0 and may_open:
@@ -311,6 +322,7 @@ class LiepinDelivery:
         from jobagent.infra import state, rounds
         from jobagent.application.playwright_work import receipt_path
         path = receipt_path(work["work_id"]).with_suffix(".preflight.json")
+        managed = self.managed_attachment_options is not None
         if may_act:
             if not self.prepared_choice:
                 raise BrowserWorkError("liepin_resume_preflight_missing", "No verified pre-submit selection is available.")
@@ -318,6 +330,8 @@ class LiepinDelivery:
             if current != self.prepared_choice:
                 raise BrowserWorkError("liepin_resume_selection_changed", "The selection changed before submission; no final click was made.")
             history = self._history_or_none(work)
+            if managed and (history is None or work["binding"]["job_id"] in history["entries"]):
+                raise BrowserWorkError("liepin_prior_application_unresolved", "Verify absence in the official history before submission.")
             checkpoint = {"binding": work["binding"], "nonce": work["nonce"], "choice": current,
                           "selected": work["task"]["attachment_reference"], "observed_at": rounds.utc_now(),
                           "prior_resume_cards": self._conversation(work)["resume_cards"],
@@ -335,7 +349,9 @@ class LiepinDelivery:
         while True:
             conversation = self._conversation(work)
             prior = checkpoint["prior_resume_cards"]
-            cards = conversation["resume_cards"]
+            # The managed observer may recover a resume from official history
+            # after the browser restarts with the conversation drawer closed.
+            cards = conversation.get("resume_cards", []) if managed else conversation["resume_cards"]
             new_card = cards[-1] if len(cards) == len(prior) + 1 and cards[:-1] == prior else ""
             if (new_card and "在线简历" in new_card and "附件简历" in new_card
                     and conversation["resume_receipts"][-1]["acknowledged"]):
@@ -348,10 +364,17 @@ class LiepinDelivery:
             # application record is the authoritative receipt for this action.
             history = self._history_or_none(work)
             if history is not None and work["binding"]["job_id"] in history["entries"]:
+                record = history["entries"][work["binding"]["job_id"]]
+                if managed and (checkpoint["prior_history_total"] is None
+                        or record["title"] != work["task"]["job"]["title"]
+                        or (self.identity.get("company") and record["company"] != self.identity["company"])
+                        or not self.runtime.same_route(record["url"], work["task"]["job"]["url"])):
+                    raise BrowserWorkError("liepin_resume_receipt_pending", "The history does not verify this submission.")
                 return {"outcome": "success", "evidence": {**self.identity, **conversation,
                     "resume_state": "sent", "resume_reference": checkpoint["choice"]["resume_reference"],
                     "receipt_kind": "application_history", "receipt_checked": True,
                     "history_checked": True, "history_total": history["total"],
+                    **({"history_record": {key: record[key] for key in ("id", "url", "title")}} if managed else {}),
                     "submission_mode": checkpoint["choice"]["submission_mode"],
                     "attachment_reference": checkpoint["selected"], "attachment_selection_verified": True}}
             if time.monotonic() >= deadline:

@@ -15,7 +15,7 @@ from jobagent.drivers.boss import create_driver
 from .constants import LIEPIN_LOGIN_USER_PROMPT
 from .city_resolver import BUNDLED_CITY_CODES, LiepinCityResolver, normalize_city_name
 from .parser import liepin_job_id, parse_liepin_job
-from .selectors import build_liepin_city_controls_script, build_liepin_snapshot_script
+from .selectors import LIEPIN_SEARCH_IDENTITY_JS, build_liepin_city_controls_script, build_liepin_snapshot_script
 
 LIEPIN_CITY_CODES = BUNDLED_CITY_CODES
 
@@ -733,6 +733,7 @@ class LiepinReadOnlyCollector:
           const mode = 'liepin_city_search_evidence';
           const normalize = value => String(value || '').trim().replace(/市$/, '');
           const cityControls = __LIEPIN_CITY_CONTROLS__;
+          __LIEPIN_SEARCH_IDENTITY__
           const visible = el => {
             if (!el) return false;
             const style = window.getComputedStyle(el);
@@ -754,9 +755,10 @@ class LiepinReadOnlyCollector:
           let urlQuery = '';
           try { urlQuery = new URL(location.href).searchParams.get('key') || ''; }
           catch (error) { urlQuery = ''; }
-          const jobCardCount = document.querySelectorAll('.jobCardPcContainer, .job-card-pc-container, .job-card, .sojob-item-main, a[href*="/job/"], a[href*="/a/"]').length;
+          const jobCardCount = liepinJobLinkCount();
           const body = (document.body && (document.body.innerText || document.body.textContent) || '').slice(0, 3000);
-          const noResults = jobCardCount === 0 && /暂无相关职位|暂时没有合适|没有找到相关职位|未找到相关职位/.test(body);
+          const noResults = jobCardCount === 0 && !liepinHasCardContainers()
+            && /暂无相关职位|暂时没有合适|没有找到相关职位|未找到相关职位/.test(body);
           return JSON.stringify({
             ok: true,
             mode,
@@ -774,6 +776,7 @@ class LiepinReadOnlyCollector:
         """
         result = self.driver._exec_js(
             js.replace("__LIEPIN_CITY_CONTROLS__", build_liepin_city_controls_script())
+              .replace("__LIEPIN_SEARCH_IDENTITY__", LIEPIN_SEARCH_IDENTITY_JS)
         )
         if isinstance(result, dict) and "raw" in result:
             try:

@@ -11,8 +11,9 @@ from jobagent.platforms.zhilian.playwright_resume import inventory, preference
 
 
 class ZhilianDelivery:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, managed=False):
         self.runtime = runtime
+        self.managed = managed
         self.page = None
         self.identity = None
         self.preflight = None
@@ -44,6 +45,10 @@ class ZhilianDelivery:
             raise BrowserWorkError('zhilian_action_not_validated', 'This Zhilian action is not supported by the packaged executor.')
         self.page = self.runtime.job_page(work)
         account = self._text('.c-login__top__name')
+        if self.managed:
+            expected = self.runtime.session.get('accounts', {}).get('zhilian')
+            if expected and expected != account:
+                raise BrowserWorkError('playwright_account_changed', 'The current Zhilian account differs from the approved one.')
         self.identity = {**self.runtime.evidence(work), 'account_label':account,'login_state':'authenticated'}
         if work['action'] == 'inspect_session':
             self.page.locator('.c-login__top').hover()
@@ -77,7 +82,8 @@ class ZhilianDelivery:
         return button
 
     def _inspect(self, work):
-        history = read_history(self.runtime, work, self.identity['account_label'])
+        account = self.identity['account_label']
+        history = read_history(self.runtime, work, account, refresh=self.managed)
         row = history['entries'].get(work['binding']['job_id'])
         observed = {**self.identity,'history_checked':True,'history_complete':True,
                     'communication_state':'not_applicable','receipt_checked':True}
@@ -89,10 +95,19 @@ class ZhilianDelivery:
             return {**observed,'resume_state':'sent','resume_reference':None,
                     'resume_name_unavailable':True,'prior_application':True,
                     'receipt_kind':'application_history','history_record':row}
-        chosen = preference(work, self.identity['account_label'])
-        _, selected = inventory(self.runtime, work, account_label=self.identity['account_label'])
-        if selected['selected'] != chosen['reference']:
-            raise BrowserWorkError('zhilian_resume_default_changed', 'The visible default is not the user-confirmed online resume; no application was made.', requires_user_action=True)
+        if self.managed:
+            # Workbench previews the observed online resume before obtaining
+            # per-job consent. Never change the platform default in preparation.
+            _, selected = inventory(self.runtime, work, account_label=account, refresh=True)
+            if not any(option['kind'] == 'online' and option['reference'] == selected['selected']
+                       for option in selected['options']):
+                raise BrowserWorkError('zhilian_resume_choice_required', 'Select the existing online resume in Zhilian first.',
+                                       requires_user_action=True)
+        else:
+            chosen = preference(work, account)
+            _, selected = inventory(self.runtime, work, account_label=account)
+            if selected['selected'] != chosen['reference']:
+                raise BrowserWorkError('zhilian_resume_default_changed', 'The visible default is not the user-confirmed online resume; no application was made.', requires_user_action=True)
         self.page.bring_to_front()
         return {**observed,'resume_state':'not_sent','resume_reference':selected['selected'],
                 'resume_selection_verified':True,'submission_attempted':False}
@@ -108,7 +123,7 @@ class ZhilianDelivery:
                           'observed_at':rounds.utc_now(),'prior_application_absent':True}
             state.save_json(path,checkpoint)
             self._submit_button().click()
-            self.page.wait_for_timeout(800)
+            self.page.wait_for_timeout(2500)
         checkpoint = state.load_json(path) or {}
         if (checkpoint.get('binding') != work['binding'] or checkpoint.get('nonce') != work['nonce']
                 or checkpoint.get('resume_reference') != work['task']['resume_reference']
@@ -116,6 +131,12 @@ class ZhilianDelivery:
             raise BrowserWorkError('zhilian_submission_checkpoint_missing', 'Preserve the attempted application; its checked pre-submit resume is unavailable.')
         history = read_history(self.runtime,work,self.identity['account_label'],refresh=True)
         row = history['entries'].get(work['binding']['job_id'])
+        if may_act and not row:
+            # Zhilian's official /schedule feedback list can lag the submit click by ~2-3s.
+            # Re-read official history once (read-only; never click submit again).
+            self.page.wait_for_timeout(2500)
+            history = read_history(self.runtime,work,self.identity['account_label'],refresh=True)
+            row = history['entries'].get(work['binding']['job_id'])
         if not row or row['title'] != self.identity['title'] or row['company'] != self.identity['company']:
             raise BrowserWorkError('zhilian_submission_receipt_pending', 'The exact job has no verified official application history; no second click is permitted.')
         try:
