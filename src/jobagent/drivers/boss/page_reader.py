@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 _PATHS = frozenset({"/wapi/zpgeek/search/joblist.json", "/wapi/zpgeek/job/detail.json"})
 _WORKBENCH_JOBS_URL = "https://www.zhipin.com/web/geek/jobs"
-_PAGE_WAIT_SECONDS = 12
+_PAGE_WAIT_SECONDS = 25
 _VERIFICATION_PAGE = r"""() => {
       const text=(document.body?.innerText || '').slice(0,8000);
       const visibleVerificationFrame=[...document.querySelectorAll('iframe')].some(frame=>
