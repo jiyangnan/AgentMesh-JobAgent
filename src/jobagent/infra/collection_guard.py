@@ -187,6 +187,10 @@ class CollectionGuard:
             except BaseException as exc:
                 code = exc.code if isinstance(exc, CollectionError) else "collection_read_interrupted"
                 details = dict(exc.details or {}) if isinstance(exc, CollectionError) else {}
+                if code == "boss_login_required":
+                    data["inflight"] = False
+                    state.save_json(self.path, data)
+                    raise
                 self._record_block(data, code, details.get("upstream_code"))
                 if isinstance(exc, CollectionError):
                     exc.details = {**details, **self._blocked_error(data).details}

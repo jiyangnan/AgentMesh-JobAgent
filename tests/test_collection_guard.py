@@ -379,3 +379,39 @@ except CollectionError as exc:
     result = subprocess.run([sys.executable, '-c', script, str(tmp_path / 'chrome')],
                             env=os.environ.copy(), capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stdout.strip() == 'collection_read_blocked'
+
+
+def test_boss_rejected_read_that_redirects_to_login_does_not_block_guard(tmp_path, clock):
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    values = iter(("ready", {"readerError": "boss_login_required"}, "ready", {"code": 0, "zpData": {"jobList": []}}))
+
+    def evaluate(_expression, **kwargs):
+        return {"result": {"value": next(values)}}
+
+    driver = SimpleNamespace(manager=SimpleNamespace(user_data_dir=tmp_path / "chrome"),
+                             track_round=False, cdp=SimpleNamespace(evaluate=evaluate))
+    reader = CollectionReader(driver=driver)
+    url = "https://www.zhipin.com/wapi/zpgeek/search/joblist.json"
+    with pytest.raises(CollectionError) as paused:
+        reader.api_fetch(url)
+    assert paused.value.code == "boss_login_required"
+    reader._boss_guard.assert_available()
+    assert reader.api_fetch(url)["code"] == 0
+
+
+def test_boss_rejected_read_with_login_message_raises_login_required_without_blocking(tmp_path, clock):
+    from jobagent.drivers.collection_reader import CollectionReader
+
+    values = iter(("ready", {"code": 1, "message": "请先登录"}))
+
+    def evaluate(_expression, **kwargs):
+        return {"result": {"value": next(values)}}
+
+    driver = SimpleNamespace(manager=SimpleNamespace(user_data_dir=tmp_path / "chrome"),
+                             track_round=False, cdp=SimpleNamespace(evaluate=evaluate))
+    reader = CollectionReader(driver=driver)
+    with pytest.raises(CollectionError) as paused:
+        reader.api_fetch("https://www.zhipin.com/wapi/zpgeek/search/joblist.json")
+    assert paused.value.code == "boss_login_required"
+    reader._boss_guard.assert_available()
