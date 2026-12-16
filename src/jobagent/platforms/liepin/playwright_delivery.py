@@ -345,7 +345,9 @@ class LiepinDelivery:
                 or checkpoint.get("selected") != work["task"].get("attachment_reference")
                 or checkpoint.get("choice", {}).get("resume_reference") != work["task"]["resume_reference"]):
             raise BrowserWorkError("liepin_submission_checkpoint_missing", "Preserve the attempted submission; its checked pre-submit choice is unavailable.")
-        deadline = time.monotonic() + (30 if may_act else 0)
+        started = time.monotonic()
+        deadline = started + (30 if may_act else 0)
+        next_history_check = started if not may_act else started + 2.0
         while True:
             conversation = self._conversation(work)
             prior = checkpoint["prior_resume_cards"]
@@ -362,7 +364,11 @@ class LiepinDelivery:
                     "attachment_reference": checkpoint["selected"], "attachment_selection_verified": True}}
             # Headhunter conversations do not post a resume card. The official
             # application record is the authoritative receipt for this action.
-            history = self._history_or_none(work)
+            now = time.monotonic()
+            should_check_history = (not may_act) or now >= next_history_check or now >= deadline
+            history = self._history_or_none(work) if should_check_history else None
+            if should_check_history:
+                next_history_check = now + 3.5
             if history is not None and work["binding"]["job_id"] in history["entries"]:
                 record = history["entries"][work["binding"]["job_id"]]
                 if managed and (checkpoint["prior_history_total"] is None
@@ -377,7 +383,7 @@ class LiepinDelivery:
                     **({"history_record": {key: record[key] for key in ("id", "url", "title")}} if managed else {}),
                     "submission_mode": checkpoint["choice"]["submission_mode"],
                     "attachment_reference": checkpoint["selected"], "attachment_selection_verified": True}}
-            if time.monotonic() >= deadline:
+            if now >= deadline:
                 raise BrowserWorkError("liepin_resume_receipt_pending", "No acknowledged job-bound resume card is visible; never submit again.")
             self.page.wait_for_timeout(250)
 

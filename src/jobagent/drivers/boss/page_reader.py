@@ -22,6 +22,11 @@ _VERIFICATION_PAGE = r"""() => {
 _PAGE_CLIENT = r"""() => {
       const chunks = window.webpackChunkgeek;
       if (!Array.isArray(chunks)) return null;
+      const cacheKey = Symbol.for('jobagent.ro.client');
+      const cached = chunks[cacheKey];
+      if (typeof cached?.get === 'function' && cached.interceptors?.request && cached.interceptors?.response) {
+        return cached;
+      }
       let loader;
       chunks.push([['jobagent_readonly_'+crypto.randomUUID()],{},r=>loader=r]);
       chunks.pop();
@@ -33,7 +38,11 @@ _PAGE_CLIENT = r"""() => {
       });
       const clients=[...new Set(matches.flatMap(([id])=>Object.values(loader(id))).filter(value=>
         typeof value?.get==='function' && value.interceptors?.request && value.interceptors?.response))];
-      return clients.length === 1 ? clients[0] : null;
+      if (clients.length === 1) {
+        try { Object.defineProperty(chunks, cacheKey, { value: clients[0], configurable: true }); } catch {}
+        return clients[0];
+      }
+      return null;
     }"""
 _LOGIN_PAGE = r"""() => {
       const loginSelector = '.sign-content, .login-dialog, .passport-login-container, .dialog-wrap .sign-form';

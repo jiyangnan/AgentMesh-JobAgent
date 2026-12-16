@@ -49,13 +49,12 @@ class ResumeParser:
         """Extract text from PDF using PyMuPDF."""
         import fitz  # pymupdf
 
-        doc = fitz.open(path)
         parts: list[str] = []
-        for page in doc:
-            text = page.get_text()
-            if text.strip():
-                parts.append(text)
-        doc.close()
+        with fitz.open(path) as doc:
+            for page in doc:
+                text = page.get_text()
+                if text.strip():
+                    parts.append(text)
         return "\n".join(parts)
 
     def _extract_docx(self, path: Path) -> str:
@@ -94,15 +93,3 @@ class ResumeParser:
         if len(text) > 8000:
             text = text[:8000] + "\n...[truncated for LLM context window]"
         return text
-
-
-def guess_encoding(file_path: str | Path) -> str:
-    """Best-effort text file encoding detection."""
-    path = Path(file_path)
-    for encoding in ("utf-8", "gbk", "gb2312", "latin-1"):
-        try:
-            path.read_text(encoding=encoding)
-            return encoding
-        except UnicodeDecodeError:
-            continue
-    return "utf-8"

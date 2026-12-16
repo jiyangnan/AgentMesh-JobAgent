@@ -199,8 +199,10 @@ def _update_lock():
             except FileNotFoundError:
                 pass
     try:
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        os.close(fd)
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
         yield
     finally:
         path.unlink(missing_ok=True)

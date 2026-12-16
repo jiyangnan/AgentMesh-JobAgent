@@ -320,12 +320,20 @@ def collect_from_search_plan(
                 repair_collection=repair_collection)
         finally:
             reader.disconnect()
+    owns_driver = driver is None
     driver = driver or create_driver(platform=platform)
 
     def checkpoint() -> None:
         if checkpoint_callback is not None:
             if repair is not None:
                 repair["completed_pages"] = [list(item) for item in sorted(repair_pages)]
+                repair_snapshot = {
+                    **repair,
+                    "completed_pages": [list(item) for item in repair["completed_pages"]],
+                    "page_fingerprints": dict(repair["page_fingerprints"]),
+                }
+            else:
+                repair_snapshot = None
             checkpoint_callback({
                 "candidates": list(candidates),
                 "completed_pages": [list(item) for item in sorted(completed_pages)],
@@ -333,7 +341,7 @@ def collect_from_search_plan(
                 **({"page_fingerprints": page_fingerprints,
                     "elapsed_seconds": round(prior_seconds + time.monotonic() - started, 3),
                     "stop_reason": stop_reason} if bulk else {}),
-                **({"repair": deepcopy(repair)} if repair is not None else {}),
+                **({"repair": repair_snapshot} if repair_snapshot is not None else {}),
                 **({"query_observations": deepcopy(query_observations)} if platform == "linkedin" else {}),
                 **({"location_resolutions": deepcopy(location_resolutions), "location_answers": deepcopy(location_answers)}
                    if platform == "linkedin" else {}),
@@ -493,6 +501,9 @@ def collect_from_search_plan(
                 "upstream_code": exc.upstream_code,
             },
         ) from exc
+    finally:
+        if owns_driver and callable(getattr(driver, "disconnect", None)):
+            driver.disconnect()
 
     if bulk and candidates and len(candidates) < candidate_limit and len(exhausted_queries) < len(queries):
         stop_reason = "collection_query_budget_reached"

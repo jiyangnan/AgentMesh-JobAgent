@@ -17,14 +17,18 @@ def sync_verified(platform, by_job):
     saved = state.load_json(path) or {"account_ref": account, "receipts": {}}
     if saved["account_ref"] != account:
         raise ValueError("Delivery receipt outbox account mismatch")
+    reviewed_cache: dict[str, dict] = {}
     for job_id, works in by_job.items():
         closed = [w for w in works if w["state"] == "closed" and (w.get("result") or {}).get("outcome") == "success"]
         if not closed:
             continue
         source = closed[0]["task"].get("delivery_source") or {}
-        if not source.get("input_path"):
+        input_path = source.get("input_path")
+        if not input_path:
             continue
-        reviewed = state.load_json(Path(source["input_path"])) or {}
+        if input_path not in reviewed_cache:
+            reviewed_cache[input_path] = state.load_json(Path(input_path)) or {}
+        reviewed = reviewed_cache[input_path]
         auth = (reviewed.get("delivery_authorization") or {}).get("server_authorization")
         if not auth or auth.get("account_ref") != account:
             continue  # Preserve older receipts; never invent a server consent.

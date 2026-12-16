@@ -51,6 +51,16 @@ class CDPBossDriver(BossActionDriver):
         self.cdp = CDPClient()
         self._ensure_connected()
 
+    def disconnect(self) -> None:
+        """Close the CDP WebSocket without shutting down the user's Chrome instance."""
+        self.cdp.disconnect()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.disconnect()
+
     def _ensure_connected(
         self,
         platform: str | None = None,

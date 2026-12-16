@@ -32,19 +32,29 @@ def city_code_from_url(url: str) -> str | None:
     return match.group(1) if match else None
 
 
+_CITY_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+
+
 class ZhilianCityResolver:
     def __init__(self, cache_path: Path | None = None):
         self.cache_path = cache_path or APP_DIR / "metadata" / "zhilian_city_codes.json"
 
     def _load(self) -> dict[str, Any]:
-        if not self.cache_path.exists():
+        try:
+            st = self.cache_path.stat()
+        except OSError:
+            _CITY_CACHE.pop(self.cache_path, None)
             return {"schema_version": CITY_CACHE_SCHEMA_VERSION, "cities": {}}
+        cached = _CITY_CACHE.get(self.cache_path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
         try:
             payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {"schema_version": CITY_CACHE_SCHEMA_VERSION, "cities": {}}
         if not isinstance(payload, dict) or not isinstance(payload.get("cities"), dict):
             return {"schema_version": CITY_CACHE_SCHEMA_VERSION, "cities": {}}
+        _CITY_CACHE[self.cache_path] = (st.st_mtime_ns, st.st_size, payload)
         return payload
 
     def lookup(self, city: str) -> tuple[str | None, str]:
@@ -82,6 +92,7 @@ class ZhilianCityResolver:
         temporary = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(self.cache_path)
+        _CITY_CACHE.pop(self.cache_path, None)
 
     def verify_snapshot(
         self,
