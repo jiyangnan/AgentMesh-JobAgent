@@ -98,12 +98,11 @@ def read_history(runtime, work, account_label, *, refresh=False):
         seen = set()
         for index in range(1, 101):
             guard.check()
-            identifiers = []
             for row in current:
                 identifier, url = history_identity(row['url'])
                 if not row['title'] or not row['company'] or not row['status'] or not row['recorded_at'] or identifier in seen:
                     raise BrowserWorkError('zhilian_history_incomplete', 'A history row is incomplete or a page repeated.')
-                seen.add(identifier); identifiers.append(identifier)
+                seen.add(identifier)
                 entries[identifier] = {**row, 'id':identifier, 'url':url, 'category':label}
             pages.append({'category':label,'page':index,'count':len(current)})
             next_page = page.locator('.ivu-page-next')

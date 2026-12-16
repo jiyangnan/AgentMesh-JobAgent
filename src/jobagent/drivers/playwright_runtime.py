@@ -25,6 +25,7 @@ class PlaywrightRuntime:
         self.profile_verified = False
         self.guard = None
         self._navigation_observers = {}
+        self._target_ids = {}
 
     def __enter__(self):
         try:
@@ -62,6 +63,7 @@ class PlaywrightRuntime:
         for page, handler in self._navigation_observers.values():
             page.remove_listener("framenavigated", handler)
         self._navigation_observers.clear()
+        self._target_ids.clear()
         if self.driver:
             self.driver.stop()
             self.driver = None
@@ -130,11 +132,22 @@ class PlaywrightRuntime:
         return self.page
 
     def target_id(self, page=None):
-        connection = self.context.new_cdp_session(page or self.page)
+        target_page = page or self.page
+        key = id(target_page)
+        cached = self._target_ids.get(key)
+        if cached is not None and cached[0] is target_page:
+            is_closed = getattr(target_page, "is_closed", None)
+            if not callable(is_closed) or not is_closed():
+                return cached[1]
+            self._target_ids.pop(key, None)
+        connection = self.context.new_cdp_session(target_page)
         try:
-            return connection.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+            tid = connection.send("Target.getTargetInfo")["targetInfo"]["targetId"]
         finally:
             connection.detach()
+        if target_page is not None:
+            self._target_ids[key] = (target_page, tid)
+        return tid
 
     def auxiliary_page(self, work, url, *, purpose, refresh=False):
         """Reuse one owned read-only account page without losing the job dialog."""

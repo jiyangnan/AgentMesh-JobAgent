@@ -14,26 +14,48 @@ _SELECTORS = {
     "zhilian": ".describtion__detail-content, .job-description, .job-detail-description",
     "51job": ".job_msg, .job-detail, .job-info",
 }
+_CLASS_RE = re.compile(r"\.([\w-]+)")
+_PLATFORM_CLASSES = {
+    plat: frozenset(c for c in _CLASS_RE.findall(sel) if c not in {"job-detail-section", "text"})
+    for plat, sel in _SELECTORS.items()
+}
+_IGNORED_TAGS = frozenset({"script", "style", "noscript", "template"})
+_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+_RESTRICTED_RE = re.compile(r"安全验证|滑动验证|访问过于频繁|访问受限|请完成验证")
+_LOGIN_RE = re.compile(r"登录后查看|请先登录|登录后继续")
+_BOSS_PATH_RE = re.compile(r"/job_detail/[^/]+\.html")
+_LIEPIN_PATH_RE = re.compile(r"/(?:job|a)/[^/]+\.(s?html)")
+_ZHILIAN_PATH_RE = re.compile(r"/jobdetail/[^/]+(?:/)?")
+_ZHILIAN_HOST_PATH_RE = re.compile(r"/[^/]+\.html?")
+_JOB51_PATH_RE = re.compile(r"/(?:[^/]+/)?[0-9]+\.html")
 
 
 class _DetailHTML(HTMLParser):
     """Parse inert response text locally; never render returned HTML."""
     def __init__(self, platform):
         super().__init__(convert_charrefs=True)
-        self.classes = set(re.findall(r"\.([\w-]+)", _SELECTORS[platform]))
-        self.classes.discard("job-detail-section")  # Container alone is too broad.
-        self.classes.discard("text")  # Generic site text is not a job description.
+        self.classes = _PLATFORM_CLASSES[platform]
         self.stack = []
         self.parts = []
         self.body = []
 
     def handle_starttag(self, tag, attrs):
-        values = dict(attrs)
-        match = bool(set(values.get("class", "").split()) & self.classes)
         parent = self.stack[-1] if self.stack else ("", False, False)
-        capture = parent[1] or match
-        ignored = parent[2] or tag in {"script", "style", "noscript", "template"}
-        if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+        capture = parent[1]
+        if not capture and attrs:
+            classes = self.classes
+            for key, value in attrs:
+                if key == "class" and value:
+                    for token in value.split():
+                        if token in classes:
+                            capture = True
+                            break
+                    break
+        ignored = parent[2] or tag in _IGNORED_TAGS
+        if tag not in _VOID_TAGS:
             self.stack.append((tag, capture, ignored))
         elif capture and tag == "br":
             self.parts.append("\n")
@@ -81,8 +103,8 @@ def _background_detail(reader, platform, url):
         from jobagent.platforms.zhilian.modern import description_from_document
         jd = description_from_document(str(result.get("html") or ""), url) or jd
     return {"url": result.get("url", ""),
-            "restricted": bool(re.search(r"安全验证|滑动验证|访问过于频繁|访问受限|请完成验证", text)),
-            "login": bool(re.search(r"登录后查看|请先登录|登录后继续", text)),
+            "restricted": bool(_RESTRICTED_RE.search(text)),
+            "login": bool(_LOGIN_RE.search(text)),
             "jd": jd[:20000]}
 
 
@@ -97,15 +119,15 @@ def detail_url_allowed(platform, url):
             return False
         path = parsed.path
         if platform == "boss":
-            return bool(re.fullmatch(r"/job_detail/[^/]+\.html", path))
+            return bool(_BOSS_PATH_RE.fullmatch(path))
         if platform == "liepin":
-            return bool(re.fullmatch(r"/(?:job|a)/[^/]+\.(s?html)", path))
+            return bool(_LIEPIN_PATH_RE.fullmatch(path))
         if platform == "zhilian":
-            return bool(re.fullmatch(r"/jobdetail/[^/]+(?:/)?", path)
-                        or (host == "jobs.zhaopin.com" and re.fullmatch(r"/[^/]+\.html?", path)))
+            return bool(_ZHILIAN_PATH_RE.fullmatch(path)
+                        or (host == "jobs.zhaopin.com" and _ZHILIAN_HOST_PATH_RE.fullmatch(path)))
         if path.rstrip("/") == "/pc/jobdetail":
             return bool(dict(parse_qsl(parsed.query)).get("jobId"))
-        return host == "jobs.51job.com" and bool(re.fullmatch(r"/(?:[^/]+/)?[0-9]+\.html", path))
+        return host == "jobs.51job.com" and bool(_JOB51_PATH_RE.fullmatch(path))
     except (ValueError, KeyError, TypeError):
         return False
 

@@ -21,9 +21,12 @@ class ZhilianDelivery:
     def _text(self, selector):
         value = self.page.locator(selector)
         value.wait_for(state='visible')
-        if value.count() != 1 or not value.inner_text().strip():
+        if value.count() != 1:
             raise BrowserWorkError('zhilian_identity_ambiguous', 'The exact job/account identity is unavailable.')
-        return value.inner_text().strip()
+        text = value.inner_text().strip()
+        if not text:
+            raise BrowserWorkError('zhilian_identity_ambiguous', 'The exact job/account identity is unavailable.')
+        return text
 
     def _account_link(self, locator, path):
         if locator.count() != 1 or not locator.is_visible():

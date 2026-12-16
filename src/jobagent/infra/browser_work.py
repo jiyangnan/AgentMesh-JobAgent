@@ -154,7 +154,7 @@ def _initialize(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction(*, create: bool = False) -> Iterator[sqlite3.Connection | None]:
+def _transaction(*, create: bool = False, readonly: bool = False) -> Iterator[sqlite3.Connection | None]:
     """Use a new connection and transaction for every command/process."""
     conn = None
     try:
@@ -173,11 +173,24 @@ def _transaction(*, create: bool = False) -> Iterator[sqlite3.Connection | None]
         conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = FULL")
-        conn.execute("BEGIN IMMEDIATE")
-        _initialize(conn)
-        yield conn
-        conn.commit()
+        if readonly:
+            conn.execute("BEGIN")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                conn.rollback()
+                conn.execute("PRAGMA synchronous = FULL")
+                conn.execute("BEGIN IMMEDIATE")
+                _initialize(conn)
+                conn.commit()
+                conn.execute("BEGIN")
+            yield conn
+            conn.rollback()
+        else:
+            conn.execute("PRAGMA synchronous = FULL")
+            conn.execute("BEGIN IMMEDIATE")
+            _initialize(conn)
+            yield conn
+            conn.commit()
     except BrowserWorkError:
         if conn is not None:
             conn.rollback()
@@ -275,33 +288,51 @@ def ensure_work(*, action: str, task: dict, binding: dict,
 def get_work(work_id, binding) -> dict:
     """Read work matching an account/round plus optional expected context."""
     work_id, binding = _text(work_id, "work_id"), _binding(binding)
-    with _transaction() as conn:
+    with _transaction(readonly=True) as conn:
         return _get(conn, work_id, binding)
 
 
 def list_work(binding) -> list[dict]:
     """List only work matching the supplied account-bound context."""
     binding = _binding(binding)
-    with _transaction() as conn:
+    with _transaction(readonly=True) as conn:
         if conn is None:
             return []
-        works = [_decode(row) for row in conn.execute("SELECT * FROM works ORDER BY created_at, work_id")]
-        return [work for work in works if _matches(work["binding"], binding)]
+        out = []
+        for row in conn.execute("SELECT * FROM works ORDER BY created_at, work_id"):
+            try:
+                row_binding = json.loads(row["binding_json"])
+            except ValueError as exc:
+                raise _error("browser_work_storage_corrupted", "Saved browser work is invalid.") from exc
+            if not isinstance(row_binding, dict):
+                raise _error("browser_work_storage_corrupted", "Saved browser work is invalid.")
+            if _matches(row_binding, binding):
+                out.append(_decode(row))
+        return out
 
 
 def list_account_work(account_ref: str) -> list[dict]:
     """Read one verified account's history across rounds, never other accounts."""
     account_ref = _text(account_ref, "account_ref")
-    with _transaction() as conn:
+    with _transaction(readonly=True) as conn:
         if conn is None:
             return []
-        works = [_decode(row) for row in conn.execute("SELECT * FROM works ORDER BY created_at, work_id")]
-        return [work for work in works if work["binding"].get("account_ref") == account_ref]
+        out = []
+        for row in conn.execute("SELECT * FROM works ORDER BY created_at, work_id"):
+            try:
+                row_binding = json.loads(row["binding_json"])
+            except ValueError as exc:
+                raise _error("browser_work_storage_corrupted", "Saved browser work is invalid.") from exc
+            if not isinstance(row_binding, dict):
+                raise _error("browser_work_storage_corrupted", "Saved browser work is invalid.")
+            if row_binding.get("account_ref") == account_ref:
+                out.append(_decode(row))
+        return out
 
 
 def work_receipts(work_id: str, binding: dict) -> list[dict]:
     """Read immutable receipts only after verifying the work's owner/context."""
-    with _transaction() as conn:
+    with _transaction(readonly=True) as conn:
         _get(conn, work_id, _binding(binding))
         return [json.loads(row["result_json"]) for row in conn.execute(
             "SELECT result_json FROM receipts WHERE work_id = ? ORDER BY received_at, receipt_id",
@@ -311,7 +342,7 @@ def work_receipts(work_id: str, binding: dict) -> list[dict]:
 def pending_work(binding) -> dict | None:
     """Recover current work; an issued intent never implies a new permission."""
     binding = _binding(binding)
-    with _transaction() as conn:
+    with _transaction(readonly=True) as conn:
         row = conn.execute("SELECT * FROM works WHERE state != 'closed'").fetchone() if conn else None
         if row is None:
             return None

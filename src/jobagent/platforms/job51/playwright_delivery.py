@@ -29,9 +29,12 @@ def job_identity(url):
 def unique_text(page, selector):
     node=page.locator(selector)
     node.wait_for(state='visible')
-    if node.count()!=1 or not node.inner_text().strip():
+    if node.count()!=1:
         raise BrowserWorkError('job51_identity_ambiguous','The visible job, account or resume identity is ambiguous.')
-    return node.inner_text().strip()
+    text=node.inner_text().strip()
+    if not text:
+        raise BrowserWorkError('job51_identity_ambiguous','The visible job, account or resume identity is ambiguous.')
+    return text
 
 
 def hydrated_account(page, *, timeout_seconds=5.0):

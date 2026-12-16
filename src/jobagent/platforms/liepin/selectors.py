@@ -306,7 +306,7 @@ def build_liepin_snapshot_script(limit: int = 20) -> str:
           workYear: experience,
           education: degree,
           jobUrl: url,
-          rawText: text
+          rawText: text.slice(0, 1600)
         }});
       }}
       return JSON.stringify({{

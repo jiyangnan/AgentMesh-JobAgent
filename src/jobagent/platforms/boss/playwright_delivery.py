@@ -122,16 +122,18 @@ class BossDelivery:
         conversation_only = (work["action"] == "send_greeting"
                              or work["task"].get("inspection_phase") == "after_communication"
                              or (work["action"] == "open_communication" and work["state"] != "ready"))
+        observed = None
         if conversation_only:
             self._message_page(work)
-            self._conversation(work)
+            observed = self._conversation(work)
         else:
             self._detail(work)
             if self.friend and not self.unavailable:
                 self._message_page(work)
-                self._conversation(work)
+                observed = self._conversation(work)
         if work["action"] == "send_greeting" and work["state"] == "ready":
-            observed = self._conversation(work)
+            if observed is None:
+                observed = self._conversation(work)
             draft = self._text("#chat-input")
             if observed["message_state"] == "unknown" or draft not in {"", work["task"]["job"]["cloud_greeting"]}:
                 raise BrowserWorkError("boss_greeting_precondition_unknown", "Preserve the pending message or existing draft; no send intent was issued.")
