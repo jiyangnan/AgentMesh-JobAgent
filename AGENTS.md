@@ -134,3 +134,145 @@ progress entry in the internal ledger is not the reflow. After reflowing,
 run `scripts/reflow_check.py` inside the internal repo and include its
 exit status in the handoff. Version constants in the internal layer follow
 this repo's release tag.
+
+## 9. Project covenant: main, verification and cleanup
+
+This public-client covenant supplements the existing collaboration and safety rules. Keep repository instructions public-safe; no private operational records, local machine paths or credentials belong here.
+
+### 9.1 Start from the original checkout
+
+- Begin each task in the original project directory. Inspect its branch, tracked
+  and untracked changes, remotes, all registered worktrees, local/remote branches
+  and open PRs. Inspect active Git hooks, CI triggers, repository rules, external
+  deployment integrations and scheduled dependencies before a Git mutation.
+- Fetch the current `origin/main`. Fast-forward the original checkout only when
+  it is clean and already on `main`; preserve other branches and uncommitted
+  work. Never reset, force-push, overwrite a directory or merge unrelated work.
+- Start a short-lived branch/worktree from that refreshed main. Record owner,
+  scope, base SHA, worktree and exit conditions in the task record. Coordinate
+  with other sessions/devices before changing shared refs. The next task starts
+  again from the newly updated main, not a previous task branch.
+
+### 9.2 Develop and validate the exact change
+
+- Temporary worktrees are for development and testing. Stage only the reviewed
+  file list. Keep existing rules and language, and inspect the exact candidate
+  diff and applicable tests before pushing it.
+- Documentation-only edits require facts, links, anchors, executable examples
+  and public-boundary checks. Required repository CI still applies; do not skip
+  checks, auto-approve a PR or bypass branch protection. CI test packages are
+  disposable verification outputs, not authorized release packages.
+- If a change touches website surfaces, retain the supported four-language
+  content, Web `/app/`, legacy links and callbacks. These obligations apply to
+  existing affected features; they do not introduce a website into this repo.
+- A push, PR or merge that triggers deployment or distribution needs the
+  corresponding authorization. If that boundary or an external review blocks
+  landing, keep a readable local candidate and, when safe, a documentation
+  branch/PR; record the precise blocker instead of weakening a gate.
+
+### 9.3 Land and read back
+
+After applicable acceptance, merge only this reviewed scope into `main` through
+repository rules and synchronize GitHub. Compare complete local HEAD,
+`origin/main` and live GitHub main SHAs character for character. A conflict,
+failed/unknown required check or SHA mismatch stops release. A successful PR
+merge does not move another checkout: fast-forward a clean original `main`,
+otherwise retain its work and report that the canonical directory is not ready.
+Keep validation, merge, deployment, public availability and user acceptance
+separate. Do not publish, deploy, tag or update a managed upgrade manifest
+without authorization.
+
+### 9.4 Pre-package main-line gate and actual deliverable
+
+Official packages must be built in the original project checkout from one
+identified, clean, synchronized main commit. Never ship from a feature branch,
+a temporary worktree or a mixture of directories. Review ignored build inputs
+and old outputs separately; a clean Git status does not validate cached files.
+
+After the §9.1 hook/integration review, run this complete Bash block **from the
+original project root** immediately before an authorized official build. It
+performs no build or release. Every failure stops the build; do not suppress its
+exit status. Network failure is a failed gate.
+
+```bash
+bash <<'JOBAGENT_MAIN_GATE'
+set -euo pipefail
+jobagent_fail() { printf '%s\n' "STOP: $*" >&2; exit 1; }
+jobagent_root=$(git rev-parse --show-toplevel)
+[ "$(pwd -P)" = "$(cd "$jobagent_root" && pwd -P)" ] ||
+  jobagent_fail 'run from the original project root'
+[ "$(git rev-parse --path-format=absolute --git-dir)" = \
+  "$(git rev-parse --path-format=absolute --git-common-dir)" ] ||
+  jobagent_fail 'a linked worktree cannot produce an official package'
+[ "$(git branch --show-current)" = main ] || jobagent_fail 'not on main'
+[ -z "$(git status --porcelain=v1 --untracked-files=all)" ] ||
+  jobagent_fail 'tracked or untracked changes exist'
+for jobagent_origin in "$(git remote get-url origin)" "$(git remote get-url --push --all origin)"; do
+  case "$jobagent_origin" in
+    https://github.com/jiyangnan/AgentMesh-JobAgent.git|https://github.com/jiyangnan/AgentMesh-JobAgent|git@github.com:jiyangnan/AgentMesh-JobAgent.git) ;;
+    *) jobagent_fail 'origin must identify this GitHub repository' ;;
+  esac
+done
+git fetch --prune origin
+jobagent_head=$(git rev-parse --verify HEAD)
+jobagent_tracking=$(git rev-parse --verify origin/main)
+jobagent_live=$(git ls-remote --exit-code origin refs/heads/main)
+[ "$jobagent_live" = "$(printf '%s\trefs/heads/main' "$jobagent_head")" ] ||
+  jobagent_fail 'HEAD differs from live GitHub main'
+[ "$jobagent_head" = "$jobagent_tracking" ] ||
+  jobagent_fail 'HEAD differs from origin/main'
+[ "$(git rev-parse HEAD)" = "$jobagent_head" ] &&
+[ "$(git branch --show-current)" = main ] &&
+[ -z "$(git status --porcelain=v1 --untracked-files=all)" ] ||
+  jobagent_fail 'the checkout changed during the gate'
+printf 'HEAD=%s\norigin/main=%s\nGitHub/main=%s\n' \
+  "$jobagent_head" "$jobagent_tracking" "${jobagent_live%%[[:space:]]*}"
+JOBAGENT_MAIN_GATE
+```
+
+Save the successful full SHA in the build record. Use the repository's existing
+build/release procedure and approved toolchain/lockfiles from that exact checkout,
+then rerun the gate and require the same SHA. If main moved, stop rather than
+labeling the old output as the new source. Record command parameters and actual
+output filenames, versions, hashes and verification receipts. Do not promote a
+CI test package into an official artifact.
+
+Verify the **actual wheel selected for release**, with no stale extra wheels in
+`dist`, using the existing isolated-install gate (this does not build a wheel):
+
+```bash
+python scripts/ci/native_package_gate.py --wheel-dir dist
+```
+
+Also inspect the selected package's installed CLI version, packaged runtime and
+Skill contents, and retain that gate's exit code. For a Git-archive/Skill delivery,
+verify the actual chosen archive and installed contents with the existing release
+contract instead of claiming wheel checks cover it. The release commit, immutable
+tag, canonical archive digest and signed manifest must agree; preserve existing
+signature/hash and previous-version upgrade checks. A passed source check alone
+is not artifact acceptance. No deliverable exists until it has actually been
+built and verified under the authorized release workflow.
+
+### 9.5 Read back and close the task
+
+After an authorized release, read back the delivered version and record the full
+source commit, artifact digest, receipt and rollback basis. Then audit every task
+worktree and local/remote branch against main, open PRs, release/acceptance proof,
+ignored files, running processes and automatic/scheduled dependencies.
+
+Before deletion, save recoverable ref/commit inventories and the exit evidence.
+Delete only resources proven accepted/merged, unused by all parties/devices and
+without unique work or evidence. Ordinary merges need ancestry; squash/cherry-pick
+cleanup additionally needs equivalent content, landed changes and explicit exit
+proof. An old commit date or an ancestor alone does not establish acceptance or
+inactivity. For a remote branch, verify ownership and its exact expected SHA,
+then use an exact-ref conditional deletion; stop if the ref changes. Never force
+remove a worktree or blindly delete branches/caches.
+
+Clean this task's unused temporary services and regenerable caches once their
+purpose ends. Preserve unsaved/untracked files, active work, shared branches,
+scheduled dependencies, signatures, release packages and unique evidence. Keep
+uncertain resources and list a concrete next step. Read back the final worktrees,
+local/remote refs and original checkout; report before/after counts, retained and
+deleted items, blockers and rollback evidence. Temporary development state must
+not silently become the starting point for the next task.
